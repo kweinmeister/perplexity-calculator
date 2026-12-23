@@ -73,10 +73,10 @@ options:
 
 ## Testing
 
-Run unit tests (no model download required):
+Run unit tests (no model download required; default via `testpaths` in `pyproject.toml`):
 
 ```bash
-uv run pytest tests/unit
+uv run pytest
 ```
 
 Run integration tests (defaults to `onnx-community/SmolLM2-135M-ONNX`):

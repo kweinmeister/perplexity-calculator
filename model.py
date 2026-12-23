@@ -436,8 +436,9 @@ class ModelContext:
                                 shape.append(0)
                             else:
                                 logger.warning(
-                                    "Unknown symbolic dimension '%s' in KV cache shape. "
-                                    "Assuming 1. This may cause issues with some models.",
+                                    "Unknown symbolic dimension '%s' in KV cache "
+                                    "shape. Assuming 1. This may cause issues with "
+                                    "some models.",
                                     dim,
                                 )
                                 shape.append(1)
