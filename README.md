@@ -134,7 +134,7 @@ Run integration tests (defaults to `onnx-community/SmolLM2-135M-ONNX`):
 
 ```bash
 uv run pytest tests/integration
-uv run pytest tests/integration --model onnx-community/Llama-3.2-1B-Instruct-ONNX
+uv run pytest tests/integration --model onnx-community/granite-4.0-1b-ONNX-web
 ```
 
 ## Benchmarking
@@ -145,7 +145,7 @@ Uses `pytest-benchmark` to compare backends (records `num_texts`, `total_chars`,
 
 ```bash
 uv run pytest benchmark_time.py
-uv run pytest benchmark_time.py --model onnx-community/Llama-3.2-1B-Instruct-ONNX
+uv run pytest benchmark_time.py --model onnx-community/granite-4.0-1b-ONNX-web
 ```
 
 ### Memory Benchmark

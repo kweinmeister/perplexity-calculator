@@ -94,6 +94,11 @@ def _get_position_ids_dtype(context: ModelContext) -> np.dtype | None:
     return raw if isinstance(raw, np.dtype) else None
 
 
+def _has_use_cache_branch(context: ModelContext) -> bool:
+    raw = getattr(context, "has_use_cache_branch", False)
+    return raw if isinstance(raw, bool) else False
+
+
 def _get_max_context_length(context: ModelContext) -> int | None:
     raw = getattr(context, "max_context_length", None)
     if isinstance(raw, int) and not isinstance(raw, bool):
@@ -242,12 +247,13 @@ def score_onnxruntime_optimized(
 
     session = context.ort_session
     pos_dtype = _get_position_ids_dtype(context)
+    use_cache_branch = _has_use_cache_branch(context)
     empty_kv = context.empty_past_key_values
     input_ids_int64 = input_ids.astype(np.int64)
 
     def run_window(window_tokens: np.ndarray) -> np.ndarray:
         window_ids = window_tokens[None, :]
-        inputs = {
+        inputs: dict[str, np.ndarray] = {
             "input_ids": window_ids,
             "attention_mask": np.ones(window_ids.shape, dtype=np.int64),
         }
@@ -255,6 +261,8 @@ def score_onnxruntime_optimized(
             inputs["position_ids"] = np.arange(len(window_tokens), dtype=pos_dtype)[
                 None, :
             ]
+        if use_cache_branch:
+            inputs["use_cache_branch"] = np.array([False], dtype=bool)
         inputs.update(empty_kv)
         return cast("np.ndarray", session.run(None, inputs)[0])[0]
 
@@ -301,6 +309,7 @@ def score_onnxruntime_baseline(
 
     session = context.ort_session
     pos_dtype = _get_position_ids_dtype(context)
+    use_cache_branch = _has_use_cache_branch(context)
     input_ids_int64 = input_ids.astype(np.int64)
     past_key_values = dict(context.empty_past_key_values)
     output_names = [o.name for o in session.get_outputs()]
@@ -316,12 +325,14 @@ def score_onnxruntime_baseline(
         current_input_ids = np.array([[current_token]], dtype=np.int64)
         current_attention_mask = np.ones((1, i + 1), dtype=np.int64)
 
-        inputs = {
+        inputs: dict[str, np.ndarray] = {
             "input_ids": current_input_ids,
             "attention_mask": current_attention_mask,
         }
         if pos_dtype is not None:
             inputs["position_ids"] = np.array([[i]], dtype=pos_dtype)
+        if use_cache_branch:
+            inputs["use_cache_branch"] = np.array([i > 0], dtype=bool)
         inputs.update(past_key_values)
 
         outputs = session.run(None, inputs)

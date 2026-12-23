@@ -621,3 +621,86 @@ class TestSlidingWindowScoring:
                 max_length=4,
                 stride=5,
             )
+
+    def test_optimized_and_baseline_feed_use_cache_branch(self) -> None:
+        ctx_opt, _, _ = self._make_context([1, 2, 3])
+        ctx_opt.has_use_cache_branch = True
+        perplexity.score_onnxruntime_optimized(ctx_opt, "x")
+        opt_inputs = ctx_opt.ort_session.run.call_args.args[1]
+        np.testing.assert_array_equal(
+            opt_inputs["use_cache_branch"],
+            np.array([False], dtype=bool),
+        )
+
+        ctx_base = Mock(spec=ModelContext)
+        ctx_base.tokenizer = Mock()
+        ctx_base.tokenizer.encode.return_value = np.array([10, 20, 30], dtype=np.int32)
+        ctx_base.bos_token_id = None
+        ctx_base.position_ids_dtype = None
+        ctx_base.has_use_cache_branch = True
+        ctx_base.empty_past_key_values = {
+            "past_key_values.0.key": np.zeros((1, 0), dtype=np.float32),
+        }
+        out0 = Mock()
+        out0.name = "logits"
+        out1 = Mock()
+        out1.name = "present.0.key"
+        ctx_base.ort_session = Mock()
+        ctx_base.ort_session.get_outputs.return_value = [out0, out1]
+        logits = np.zeros((1, 1, 50), dtype=np.float32)
+        kv = np.ones((1, 1), dtype=np.float32)
+        ctx_base.ort_session.run.side_effect = [[logits, kv], [logits, kv]]
+
+        result = perplexity.score_onnxruntime_baseline(ctx_base, "x")
+        assert np.isfinite(result.perplexity)
+        first_inputs = ctx_base.ort_session.run.call_args_list[0].args[1]
+        second_inputs = ctx_base.ort_session.run.call_args_list[1].args[1]
+        np.testing.assert_array_equal(
+            first_inputs["use_cache_branch"],
+            np.array([False], dtype=bool),
+        )
+        np.testing.assert_array_equal(
+            second_inputs["use_cache_branch"],
+            np.array([True], dtype=bool),
+        )
+
+    def test_baseline_deep_layer_kv_cache_indices_do_not_collide(self) -> None:
+        num_layers = 80
+        ctx = Mock(spec=ModelContext)
+        ctx.tokenizer = Mock()
+        ctx.tokenizer.encode.return_value = np.array([1, 2, 3], dtype=np.int64)
+        ctx.bos_token_id = None
+        ctx.position_ids_dtype = None
+        ctx.has_use_cache_branch = False
+        ctx.empty_past_key_values = {
+            f"past_key_values.{layer}.{kind}": np.zeros((1, 0), dtype=np.float32)
+            for layer in range(num_layers)
+            for kind in ("key", "value")
+        }
+        logits_meta = Mock()
+        logits_meta.name = "logits"
+        present_metas = []
+        for layer in range(num_layers):
+            for kind in ("key", "value"):
+                meta = Mock()
+                meta.name = f"present.{layer}.{kind}"
+                present_metas.append(meta)
+        ctx.ort_session = Mock()
+        ctx.ort_session.get_outputs.return_value = [logits_meta, *present_metas]
+        logits = np.zeros((1, 1, 10), dtype=np.float32)
+        step1_kv = [
+            np.full((1, 1), float(idx + 1), dtype=np.float32)
+            for idx in range(num_layers * 2)
+        ]
+        step2_kv = [np.zeros((1, 2), dtype=np.float32)] * (num_layers * 2)
+        ctx.ort_session.run.side_effect = [[logits, *step1_kv], [logits, *step2_kv]]
+
+        result = perplexity.score_onnxruntime_baseline(ctx, "abc")
+        assert np.isfinite(result.perplexity)
+        second_inputs = ctx.ort_session.run.call_args_list[1].args[1]
+        for idx, (layer, kind) in enumerate(
+            (layer, kind) for layer in range(num_layers) for kind in ("key", "value")
+        ):
+            assert second_inputs[f"past_key_values.{layer}.{kind}"][0, 0] == float(
+                idx + 1,
+            )
