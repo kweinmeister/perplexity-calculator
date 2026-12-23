@@ -6,10 +6,21 @@ import data_utils
 import model
 
 
+def pytest_addoption(parser: pytest.Parser) -> None:
+    parser.addoption(
+        "--model",
+        action="store",
+        default=model.DEFAULT_MODEL_ID,
+        help="Hugging Face model ID for integration and benchmark runs.",
+    )
+
+
 @pytest.fixture(scope="session")
-def loaded_model() -> Generator[tuple[model.ModelContext, str]]:
+def loaded_model(
+    request: pytest.FixtureRequest,
+) -> Generator[tuple[model.ModelContext, str]]:
     """Fixture to load the model and tokenizer once for the entire test session."""
-    model_id = model.DEFAULT_MODEL_ID
+    model_id: str = request.config.getoption("--model")
     with model.load_model(model_id) as context:
         yield context, model_id
 

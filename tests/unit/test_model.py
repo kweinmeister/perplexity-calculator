@@ -150,6 +150,50 @@ class TestModelContext:
         assert kv["past_key_values.0.value"].dtype == np.float16
         assert kv["past_key_values.1.key"].dtype == np.float64
 
+    def test_ort_session_warns_on_malformed_json_genai_config(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        (tmp_path / "genai_config.json").write_text("{not valid json")
+        onnx_path = tmp_path / "model.onnx"
+        onnx_path.write_bytes(b"onnx")
+
+        ctx = model.ModelContext(model_path=str(tmp_path), tokenizer=Mock())
+        with patch("onnxruntime.InferenceSession") as mock_session:
+            _ = ctx.ort_session
+
+        mock_session.assert_called_once_with(str(onnx_path))
+        assert "Failed to parse genai_config.json" in caplog.text
+
+    def test_empty_past_key_values_warns_on_unknown_symbolic_dim(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        meta = Mock()
+        meta.name = "past_key_values.0.key"
+        meta.shape = ["batch_size", "mystery_dim", "past_seq_len", 8]
+        meta.type = "tensor(float)"
+        fake_session = Mock()
+        fake_session.get_inputs.return_value = [meta]
+
+        ctx = model.ModelContext(model_path="/fake", tokenizer=Mock())
+        with patch("onnxruntime.InferenceSession", return_value=fake_session):
+            kv = ctx.empty_past_key_values
+
+        assert kv["past_key_values.0.key"].shape == (1, 1, 0, 8)
+        assert "Unknown symbolic dimension 'mystery_dim'" in caplog.text
+
+    def test_tokenizer_adapter_returns_int32_ndarray(self) -> None:
+        raw = Mock()
+        raw.encode.return_value = Mock(ids=[4, 5, 6])
+        adapter = model.TokenizerAdapter(raw)
+
+        result = adapter.encode("hello")
+
+        assert result.dtype == np.int32
+        np.testing.assert_array_equal(result, np.array([4, 5, 6], dtype=np.int32))
+
 
 class TestLoadModelFallbackTokenizer:
     def test_finds_tokenizer_json_in_repo_root_when_onnx_subdir_used(
