@@ -19,8 +19,8 @@ A Python tool to calculate the perplexity of text using ONNX-based Language Mode
 
 | Method | Description |
 | :--- | :--- |
-| `onnxruntime_optimized` | Single-pass calculation using ONNX Runtime (fastest for scoring). |
-| `onnxruntime_genai` | (Default) Uses the `onnxruntime-genai` API to process tokens sequentially. |
+| `onnxruntime_optimized` | (Default) Single-pass calculation using ONNX Runtime (fastest for scoring). |
+| `onnxruntime_genai` | Uses the `onnxruntime-genai` API to process tokens sequentially (requires `genai_config.json`). |
 | `onnxruntime_baseline` | Sequential execution with manual KV caching (for reference/debugging). |
 
 ### Recommended Model
@@ -66,8 +66,8 @@ usage: main.py [-h] [--model MODEL] [--method METHOD] [text]
 options:
   -h, --help       show this help message and exit
   --model MODEL    Hugging Face model ID (default: onnx-community/SmolLM2-135M-ONNX)
-  --method METHOD  Calculation method: 'onnxruntime_genai', 'onnxruntime_optimized',
-                   or 'onnxruntime_baseline' (default: onnxruntime_genai)
+  --method METHOD  Calculation method: 'onnxruntime_optimized', 'onnxruntime_genai',
+                   or 'onnxruntime_baseline' (default: onnxruntime_optimized)
 ```
 
 ## Benchmarking

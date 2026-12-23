@@ -6,6 +6,27 @@ import onnxruntime_genai as og
 from model import ModelContext
 
 
+def _compute_nll_sum(
+    logits: np.ndarray,
+    targets: np.ndarray,
+    chunk_size: int = 128,
+) -> float:
+    """Calculates sum of negative log-likelihoods in float64 to avoid overflow."""
+    nll_sum = 0.0
+    for start in range(0, len(targets), chunk_size):
+        end = start + chunk_size
+        chunk_logits = np.asarray(logits[start:end], dtype=np.float64)
+        chunk_targets = targets[start:end]
+
+        c = np.max(chunk_logits, axis=1, keepdims=True)
+        lse = c[:, 0] + np.log(np.sum(np.exp(chunk_logits - c), axis=1))
+        row_indices = np.arange(len(chunk_targets))
+        target_logits = chunk_logits[row_indices, chunk_targets]
+        nll_sum += float(np.sum(lse - target_logits))
+
+    return nll_sum
+
+
 def _process_logits_chunk(
     logits_list: list[np.ndarray],
     targets_list: list[int],
@@ -14,27 +35,17 @@ def _process_logits_chunk(
     chunk_logits = np.stack(logits_list)
     chunk_targets = np.array(targets_list)
 
-    c = np.max(chunk_logits, axis=1, keepdims=True)
-    lse = c + np.log(np.sum(np.exp(chunk_logits - c), axis=1, keepdims=True))
-
-    row_indices = np.arange(len(chunk_targets))
-    target_logits = chunk_logits[row_indices, chunk_targets]
-
-    # Sum of NLL for this chunk
-    # NLL = lse - target_logits
-    chunk_nll_sum = np.sum(lse.squeeze() - target_logits)
-
-    return float(chunk_nll_sum), len(chunk_targets)
+    return _compute_nll_sum(chunk_logits, chunk_targets), len(chunk_targets)
 
 
 def calculate_perplexity_onnxruntime_genai(context: ModelContext, text: str) -> float:
     """Calculates perplexity using optimized NumPy operations."""
-    tokenizer = context.tokenizer
     model = context.og_model
-
     if model is None:
-        return float("inf")
+        msg = "ONNX GenAI model is not loaded."
+        raise ValueError(msg)
 
+    tokenizer = context.tokenizer
     input_ids = tokenizer.encode(text)
 
     if len(input_ids) < 2:
@@ -82,9 +93,6 @@ def calculate_perplexity_onnxruntime_genai(context: ModelContext, text: str) -> 
         nll_sum += chunk_nll_sum
         count += chunk_count
 
-    if count == 0:
-        return 0.0
-
     return float(np.exp(nll_sum / count))
 
 
@@ -121,15 +129,8 @@ def calculate_perplexity_onnxruntime_optimized(
     # Targets are input_ids 1..N-1
     targets = input_ids_int64[0, 1:]  # [SeqLen-1]
 
-    # Compute Cross Entropy / NLL efficiently
-    c = np.max(shift_logits, axis=1, keepdims=True)
-    lse = c + np.log(np.sum(np.exp(shift_logits - c), axis=1, keepdims=True))
-
-    row_indices = np.arange(len(targets))
-    target_logits = shift_logits[row_indices, targets]
-
-    # Mean NLL
-    mean_nll = np.mean(lse.squeeze() - target_logits)
+    # Compute Cross Entropy / NLL efficiently in float64
+    mean_nll = _compute_nll_sum(shift_logits, targets) / len(targets)
 
     return float(np.exp(mean_nll))
 
@@ -183,13 +184,7 @@ def calculate_perplexity_onnxruntime_baseline(
         logits = cast("np.ndarray", outputs[0])  # (1, 1, vocab_size)
 
         # Calculate loss (logits shape: 1, 1, vocab_size)
-        next_token_logits = logits[0, 0, :]
-
-        # Stable Softmax / NLL
-        c = np.max(next_token_logits)
-        lse = c + np.log(np.sum(np.exp(next_token_logits - c)))
-        target_logit = next_token_logits[target_token]
-        nll = lse - target_logit
+        nll = _compute_nll_sum(logits[0, :, :], np.array([target_token]))
 
         nll_sum += nll
         count += 1
@@ -202,7 +197,11 @@ def calculate_perplexity_onnxruntime_baseline(
         for name, val in zip(present_names, present_values, strict=True):
             # name is like 'present.0.key'
             # we want key to be 'past_key_values.0.key'
-            new_key = name.replace("present", "past_key_values")
+            new_key = (
+                f"past_key_values{name.removeprefix('present')}"
+                if name.startswith("present")
+                else name
+            )
             past_key_values[new_key] = cast("np.ndarray", val)
 
     return float(np.exp(nll_sum / count))
