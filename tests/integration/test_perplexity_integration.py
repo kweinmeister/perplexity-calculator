@@ -11,15 +11,12 @@ logger = logging.getLogger(__name__)
 
 
 @pytest.mark.parametrize(
-    "calc_fn",
-    [
-        perplexity.calculate_perplexity_onnxruntime_genai,
-        perplexity.calculate_perplexity_onnxruntime_baseline,
-        perplexity.calculate_perplexity_onnxruntime_optimized,
-    ],
+    ("method_name", "calc_fn"),
+    list(perplexity.METHODS.items()),
 )
 def test_perplexity_functions(
     loaded_model: tuple[model.ModelContext, str],
+    method_name: str,
     calc_fn: Callable[[model.ModelContext, str], float],
     test_case: dict,
 ) -> None:
@@ -34,35 +31,26 @@ def test_perplexity_functions(
     )
     expected_dict = test_case.get("perplexity")
 
-    # Skip GenAI method if the loaded model repo lacks genai_config.json
     if (
         calc_fn is perplexity.calculate_perplexity_onnxruntime_genai
         and context.og_model is None
     ):
         pytest.skip(f"Model '{model_id}' does not provide an ONNX GenAI model")
 
-    # Perform calculation
     actual = calc_fn(context, text)
-    method_name = getattr(calc_fn, "__name__", "Unknown")
     logger.info("Method: %s", method_name)
     logger.info("Example: %s", description)
     logger.info("Perplexity: %.4f", actual)
 
-    # Basic assertion
     assert isinstance(actual, float)
 
-    # Consistency check (if model-specific expectation exists)
     if expected_dict and model_id in expected_dict:
         entry = expected_dict[model_id]
 
         expected = None
         if isinstance(entry, dict):
-            # Check which file from the expected list exists in the model path
-
             found_file = False
             for filename, val in entry.items():
-                # We need to guess where the file is (root or onnx subdir)
-                # context.model_path point to the dir containing config/model
                 candidate = os.path.join(context.model_path, filename)
                 if os.path.exists(candidate):
                     expected = val

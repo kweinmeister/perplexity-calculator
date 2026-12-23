@@ -1,9 +1,13 @@
-from typing import cast
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
-import onnxruntime_genai as og
 
-from model import ModelContext
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from model import ModelContext
 
 
 def _compute_nll_sum(
@@ -11,7 +15,7 @@ def _compute_nll_sum(
     targets: np.ndarray,
     chunk_size: int = 128,
 ) -> float:
-    """Calculates sum of negative log-likelihoods in float64 to avoid overflow."""
+    """Calculate sum of negative log-likelihoods in float64 to avoid overflow."""
     nll_sum = 0.0
     for start in range(0, len(targets), chunk_size):
         end = start + chunk_size
@@ -31,7 +35,7 @@ def _process_logits_chunk(
     logits_list: list[np.ndarray],
     targets_list: list[int],
 ) -> tuple[float, int]:
-    """Calculates NLL sum and count for a chunk of logits and targets."""
+    """Calculate NLL sum and count for a chunk of logits and targets."""
     chunk_logits = np.stack(logits_list)
     chunk_targets = np.array(targets_list)
 
@@ -39,11 +43,13 @@ def _process_logits_chunk(
 
 
 def calculate_perplexity_onnxruntime_genai(context: ModelContext, text: str) -> float:
-    """Calculates perplexity using optimized NumPy operations."""
+    """Calculate perplexity sequentially using the ONNX Runtime GenAI API."""
     model = context.og_model
     if model is None:
         msg = "ONNX GenAI model is not loaded."
         raise ValueError(msg)
+
+    import onnxruntime_genai as og
 
     tokenizer = context.tokenizer
     input_ids = tokenizer.encode(text)
@@ -66,17 +72,12 @@ def calculate_perplexity_onnxruntime_genai(context: ModelContext, text: str) -> 
     count = 0
     chunk_size = 128
 
-    # Iterate over input tokens to predict the next token
-    # i goes from 0 to len-2.
-    # input: input_ids_int32[i]
-    # target: input_ids_int32[i+1]
     for i in range(len(input_ids_int32) - 1):
         append_tokens(input_ids_int32[i : i + 1])
         logits_list.append(get_logits()[0, 0, :])
         targets_list.append(int(input_ids_int32[i + 1]))
 
         if len(logits_list) >= chunk_size:
-            # Process chunk
             chunk_nll_sum, chunk_count = _process_logits_chunk(
                 logits_list,
                 targets_list,
@@ -87,7 +88,6 @@ def calculate_perplexity_onnxruntime_genai(context: ModelContext, text: str) -> 
             logits_list = []
             targets_list = []
 
-    # Process remaining logits
     if logits_list:
         chunk_nll_sum, chunk_count = _process_logits_chunk(logits_list, targets_list)
         nll_sum += chunk_nll_sum
@@ -100,7 +100,7 @@ def calculate_perplexity_onnxruntime_optimized(
     context: ModelContext,
     text: str,
 ) -> float:
-    """Calculates perplexity using single-pass ONNX Runtime inference."""
+    """Calculate perplexity using single-pass ONNX Runtime inference."""
     tokenizer = context.tokenizer
     session = context.ort_session
 
@@ -109,7 +109,6 @@ def calculate_perplexity_onnxruntime_optimized(
         return float("inf")
 
     input_ids_int64 = input_ids.astype(np.int64)
-    # Ensure 2D [1, Seq]
     if len(input_ids_int64.shape) == 1:
         input_ids_int64 = np.expand_dims(input_ids_int64, axis=0)
 
@@ -122,14 +121,9 @@ def calculate_perplexity_onnxruntime_optimized(
     outputs = session.run(None, inputs)
     logits = cast("np.ndarray", outputs[0])  # [1, SeqLen, Vocab]
 
-    # We want logits for t=0..N-2 to predict t=1..N-1
-    # logits shape: [1, SeqLen, Vocab]
     shift_logits = logits[0, :-1, :]  # [SeqLen-1, Vocab]
-
-    # Targets are input_ids 1..N-1
     targets = input_ids_int64[0, 1:]  # [SeqLen-1]
 
-    # Compute Cross Entropy / NLL efficiently in float64
     mean_nll = _compute_nll_sum(shift_logits, targets) / len(targets)
 
     return float(np.exp(mean_nll))
@@ -139,7 +133,7 @@ def calculate_perplexity_onnxruntime_baseline(
     context: ModelContext,
     text: str,
 ) -> float:
-    """Calculates perplexity using sequential execution with manual KV caching."""
+    """Calculate perplexity using sequential execution with manual KV caching."""
     tokenizer = context.tokenizer
     session = context.ort_session
 
@@ -148,22 +142,12 @@ def calculate_perplexity_onnxruntime_baseline(
         return float("inf")
 
     input_ids_int64 = input_ids.astype(np.int64)
-
-    # Initialize KV cache with empty tensors
     past_key_values = dict(context.empty_past_key_values)
-
-    # Map present_* outputs back to past_key_values_* inputs for next step
-    # We assume standard HF naming (present.X.key -> past_key_values.X.key)
-
     output_names = [o.name for o in session.get_outputs()]
-    # Expected output[0] is logits
 
     nll_sum = 0.0
     count = 0
-
     seq_len = len(input_ids_int64)
-
-    # Loop through sequence, predicting token[i+1] given token[0...i]
 
     for i in range(seq_len - 1):
         current_token = input_ids_int64[i]
@@ -178,25 +162,17 @@ def calculate_perplexity_onnxruntime_baseline(
         }
         inputs.update(past_key_values)
 
-        # Run inference
         outputs = session.run(None, inputs)
-
         logits = cast("np.ndarray", outputs[0])  # (1, 1, vocab_size)
 
-        # Calculate loss (logits shape: 1, 1, vocab_size)
         nll = _compute_nll_sum(logits[0, :, :], np.array([target_token]))
-
         nll_sum += nll
         count += 1
-
-        # Update KV Cache by mapping outputs to inputs
 
         present_values = outputs[1:]
         present_names = output_names[1:]
 
         for name, val in zip(present_names, present_values, strict=True):
-            # name is like 'present.0.key'
-            # we want key to be 'past_key_values.0.key'
             new_key = (
                 f"past_key_values{name.removeprefix('present')}"
                 if name.startswith("present")
@@ -205,3 +181,10 @@ def calculate_perplexity_onnxruntime_baseline(
             past_key_values[new_key] = cast("np.ndarray", val)
 
     return float(np.exp(nll_sum / count))
+
+
+METHODS: dict[str, Callable[[ModelContext, str], float]] = {
+    "onnxruntime_optimized": calculate_perplexity_onnxruntime_optimized,
+    "onnxruntime_genai": calculate_perplexity_onnxruntime_genai,
+    "onnxruntime_baseline": calculate_perplexity_onnxruntime_baseline,
+}

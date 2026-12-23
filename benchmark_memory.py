@@ -1,13 +1,14 @@
-import main
+import data_utils
+import model
 import perplexity
 
 
 def profile_batch() -> None:
-    data = main.load_test_data()
-    texts = main.get_test_texts(data)
+    data = data_utils.load_test_data()
+    texts = data_utils.get_test_texts(data)
 
-    with main.load_model() as context:
-        main.run_batch_perplexity(
+    with model.load_model() as context:
+        data_utils.run_batch_perplexity(
             context,
             texts,
             perplexity.calculate_perplexity_onnxruntime_genai,
