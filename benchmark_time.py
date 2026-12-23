@@ -27,7 +27,13 @@ def test_benchmark_perplexity(
     calc_fn: Callable[[model.ModelContext, str], float],
 ) -> None:
     """Benchmark the perplexity calculation on a batch of test examples."""
-    context, _ = loaded_model
+    context, model_id = loaded_model
+    if (
+        calc_fn is perplexity.calculate_perplexity_onnxruntime_genai
+        and context.og_model is None
+    ):
+        pytest.skip(f"Model '{model_id}' does not provide an ONNX GenAI model")
+
     benchmark.extra_info["num_texts"] = len(test_data)
     benchmark.extra_info["total_chars"] = sum(len(text) for text in test_data)
     benchmark.extra_info["total_tokens"] = sum(

@@ -76,7 +76,7 @@ options:
 Run unit tests (no model download required):
 
 ```bash
-uv run pytest
+uv run pytest tests/unit
 ```
 
 Run integration tests (defaults to `onnx-community/SmolLM2-135M-ONNX`):
@@ -102,8 +102,8 @@ uv run pytest benchmark_time.py --model onnx-community/Llama-3.2-1B-Instruct-ONN
 Uses `memray` to profile memory usage for a single backend:
 
 ```bash
-uv run memray run -o profile.bin benchmark_memory.py --method onnxruntime_optimized
-uv run memray summary profile.bin
+uv run memray run -f -o memory_profile.bin benchmark_memory.py --method onnxruntime_optimized
+uv run memray summary memory_profile.bin
 ```
 
 ## Contributing
