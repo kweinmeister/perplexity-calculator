@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import posixpath
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -154,6 +155,136 @@ def _resolve_genai_bos_token_id(
     if bos_token_id is None and has_repo_genai_config:
         return _as_valid_token_id(og_tokenizer.bos_token_id)
     return bos_token_id
+
+
+def _resolve_max_context_length(repo_root: str, model_path: str) -> int | None:
+    """Resolve max context length from config.json or genai_config.json."""
+    search_dirs = (model_path,) if model_path == repo_root else (model_path, repo_root)
+    hf_cfg = _first_json_dict(search_dirs, "config.json")
+    if hf_cfg is not None:
+        raw = hf_cfg.get("max_position_embeddings")
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 2:
+            return raw
+
+    genai_cfg = _first_json_dict(search_dirs, "genai_config.json")
+    if genai_cfg is not None:
+        model_cfg = genai_cfg.get("model")
+        if isinstance(model_cfg, dict):
+            raw = model_cfg.get("context_length")
+            if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 2:
+                return raw
+    return None
+
+
+def _select_genai_target(
+    model_id: str,
+    repo_files: list[str],
+    file_set: set[str],
+) -> tuple[str, str] | None:
+    """Find a genai_config.json whose decoder.filename actually exists in the repo."""
+    from huggingface_hub import hf_hub_download
+
+    candidates = [f for f in repo_files if posixpath.basename(f) == "genai_config.json"]
+    if not candidates:
+        return None
+
+    def rank(path: str) -> tuple[int, str]:
+        if path == "onnx/genai_config.json":
+            return (0, path)
+        if path == "genai_config.json":
+            return (1, path)
+        if "cpu" in path.lower():
+            return (2, path)
+        return (3, path)
+
+    for cfg_path in sorted(candidates, key=rank):
+        try:
+            local_cfg = hf_hub_download(repo_id=model_id, filename=cfg_path)
+        except Exception as e:
+            logger.warning("Failed to inspect %s in %s: %s", cfg_path, model_id, e)
+            continue
+        data = _read_json_dict(local_cfg)
+        if data is None:
+            continue
+        model_cfg = data.get("model")
+        decoder_cfg = model_cfg.get("decoder") if isinstance(model_cfg, dict) else None
+        filename = (
+            decoder_cfg.get("filename") if isinstance(decoder_cfg, dict) else None
+        )
+        if not filename:
+            continue
+        cfg_dir = posixpath.dirname(cfg_path)
+        resolved = (
+            posixpath.normpath(posixpath.join(cfg_dir, str(filename)))
+            if cfg_dir
+            else str(filename)
+        )
+        if resolved in file_set:
+            return cfg_path, resolved
+    return None
+
+
+def _build_download_patterns(
+    model_id: str,
+    *,
+    backend: str | None = None,
+) -> list[str] | None:
+    """Discover minimal HF allow_patterns for the target ONNX model and configs.
+
+    Returns None on metadata errors so callers fall back to full download.
+    """
+    from huggingface_hub import HfApi
+
+    try:
+        repo_files = list(HfApi().list_repo_files(repo_id=model_id))
+    except Exception as e:
+        logger.warning(
+            "Could not list files for %s (%s); falling back to full download.",
+            model_id,
+            e,
+        )
+        return None
+
+    file_set = set(repo_files)
+    chosen_genai_cfg: str | None = None
+    target_onnx: str | None = None
+
+    if backend is None or backend == "onnxruntime_genai":
+        genai_match = _select_genai_target(model_id, repo_files, file_set)
+        if genai_match is not None:
+            chosen_genai_cfg, target_onnx = genai_match
+
+    if target_onnx is None:
+        if "onnx/model.onnx" in file_set:
+            target_onnx = "onnx/model.onnx"
+        elif "model.onnx" in file_set:
+            target_onnx = "model.onnx"
+        else:
+            onnx_files = sorted(f for f in repo_files if f.endswith(".onnx"))
+            target_onnx = onnx_files[0] if onnx_files else None
+
+    if target_onnx is None:
+        return None
+
+    patterns: set[str] = set()
+    target_dir, target_base = posixpath.split(target_onnx)
+    shard_prefixes = (f"{target_base}_", f"{target_base}.")
+    allowed_cfg_names = set(_STAGED_MODEL_FILES)
+    cfg_dirs = {"", target_dir}
+    if chosen_genai_cfg is not None:
+        patterns.add(chosen_genai_cfg)
+        cfg_dirs.add(posixpath.dirname(chosen_genai_cfg))
+
+    for f in repo_files:
+        f_dir, f_name = posixpath.split(f)
+        is_cfg = f_dir in cfg_dirs and f_name in allowed_cfg_names
+        is_target = f_dir == target_dir and (
+            f_name == target_base or f_name.startswith(shard_prefixes)
+        )
+        if is_cfg or is_target:
+            patterns.add(f)
+
+    return sorted(patterns)
 
 
 def _read_genai_onnx_filename(model_dir: str) -> str:
@@ -482,6 +613,7 @@ class ModelContext:
     tokenizer: TokenizerProtocol
     og_model: og.Model | None = None
     bos_token_id: int | None = None
+    max_context_length: int | None = None
     _temp_dir: tempfile.TemporaryDirectory[str] | None = field(
         default=None,
         repr=False,
@@ -491,6 +623,8 @@ class ModelContext:
         default=None,
         init=False,
     )
+    _position_ids_dtype: np.dtype | None = field(default=None, init=False)
+    _position_ids_checked: bool = field(default=False, init=False)
 
     def close(self) -> None:
         """Release any temporary staging directory held by this context."""
@@ -559,6 +693,24 @@ class ModelContext:
                     )
         return self._empty_past_key_values
 
+    @property
+    def position_ids_dtype(self) -> np.dtype | None:
+        """Return the required position_ids dtype if declared by the ORT graph."""
+        if not self._position_ids_checked:
+            self._position_ids_dtype = None
+            for input_meta in self.ort_session.get_inputs():
+                name = getattr(input_meta, "name", None)
+                if name == "position_ids":
+                    ort_type = str(getattr(input_meta, "type", ""))
+                    self._position_ids_dtype = (
+                        np.dtype(np.int32)
+                        if "int32" in ort_type
+                        else np.dtype(np.int64)
+                    )
+                    break
+            self._position_ids_checked = True
+        return self._position_ids_dtype
+
 
 def load_model(
     model_id: str = DEFAULT_MODEL_ID,
@@ -583,13 +735,21 @@ def load_model(
     """
     logger.info("Loading model from %s...", model_id)
 
-    repo_root = snapshot_download(repo_id=model_id)
+    allow_patterns = _build_download_patterns(model_id, backend=backend)
+    if allow_patterns is not None:
+        repo_root = snapshot_download(
+            repo_id=model_id,
+            allow_patterns=allow_patterns,
+        )
+    else:
+        repo_root = snapshot_download(repo_id=model_id)
     logger.info("Model artifacts available at: %s", repo_root)
     model_path = _resolve_model_dir(repo_root)
     orig_model_path = model_path
     has_repo_genai_config = os.path.isfile(
         os.path.join(orig_model_path, "genai_config.json"),
     )
+    max_context_length = _resolve_max_context_length(repo_root, orig_model_path)
 
     should_load_genai = backend is None or backend == "onnxruntime_genai"
     genai_model = None
@@ -635,5 +795,6 @@ def load_model(
         tokenizer,
         genai_model,
         bos_token_id=bos_token_id,
+        max_context_length=max_context_length,
         _temp_dir=temp_dir,
     )

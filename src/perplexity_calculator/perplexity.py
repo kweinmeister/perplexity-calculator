@@ -89,22 +89,42 @@ def _encode_input_ids(
     return input_ids
 
 
+def _get_position_ids_dtype(context: ModelContext) -> np.dtype | None:
+    raw = getattr(context, "position_ids_dtype", None)
+    return raw if isinstance(raw, np.dtype) else None
+
+
+def _get_max_context_length(context: ModelContext) -> int | None:
+    raw = getattr(context, "max_context_length", None)
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return None
+
+
 def _compute_nll_sum(
     logits: np.ndarray,
     targets: np.ndarray,
     chunk_size: int = 128,
 ) -> float:
-    """Calculate sum of negative log-likelihoods in float64 to avoid overflow."""
+    """Calculate sum of negative log-likelihoods using float32 chunks.
+
+    Computes per-chunk log-sum-exp in float32 (avoiding float16 large-vocab
+    overflow while running faster and using half the chunk memory of float64)
+    and accumulates the running sum in Python float (float64).
+    """
     nll_sum = 0.0
     for start in range(0, len(targets), chunk_size):
         end = start + chunk_size
-        chunk_logits = np.asarray(logits[start:end], dtype=np.float64)
+        chunk_logits = np.asarray(logits[start:end], dtype=np.float32)
         chunk_targets = targets[start:end]
 
         c = np.max(chunk_logits, axis=1, keepdims=True)
-        lse = c[:, 0] + np.log(np.sum(np.exp(chunk_logits - c), axis=1))
+        # Keep the 1D reduction in float64 to avoid precision loss near log(1 + eps)
+        # while running the large [chunk, vocab] exp in float32.
+        sum_exp = np.sum(np.exp(chunk_logits - c), axis=1, dtype=np.float64)
+        lse = c[:, 0].astype(np.float64) + np.log(sum_exp)
         row_indices = np.arange(len(chunk_targets))
-        target_logits = chunk_logits[row_indices, chunk_targets]
+        target_logits = chunk_logits[row_indices, chunk_targets].astype(np.float64)
         nll_sum += float(np.sum(lse - target_logits))
 
     return nll_sum
@@ -184,32 +204,80 @@ def score_onnxruntime_optimized(
     text: str,
     *,
     bos: bool | None = None,
+    max_length: int | None = None,
+    stride: int | None = None,
 ) -> PerplexityResult:
-    """Score text using single-pass ONNX Runtime inference."""
+    """Score text using single-pass ONNX Runtime inference.
+
+    Falls back to strided overlapping sliding windows when ``token_count``
+    exceeds ``max_length`` (or ``context.max_context_length``).
+    """
     input_ids = _encode_input_ids(context, text, bos=bos)
     token_count = len(input_ids)
     if token_count < 2:
         return PerplexityResult.too_short(token_count)
 
+    effective_max_length = (
+        max_length if max_length is not None else _get_max_context_length(context)
+    )
+    if effective_max_length is not None and effective_max_length < 2:
+        msg = f"max_length must be >= 2, got {effective_max_length}."
+        raise ValueError(msg)
+
+    effective_stride: int | None = None
+    if effective_max_length is not None:
+        effective_stride = (
+            stride if stride is not None else max(1, effective_max_length // 2)
+        )
+        if effective_stride < 1:
+            msg = f"stride must be >= 1, got {effective_stride}."
+            raise ValueError(msg)
+
     session = context.ort_session
+    pos_dtype = _get_position_ids_dtype(context)
+    empty_kv = context.empty_past_key_values
     input_ids_int64 = input_ids.astype(np.int64)
-    if len(input_ids_int64.shape) == 1:
-        input_ids_int64 = np.expand_dims(input_ids_int64, axis=0)
 
-    inputs = {
-        "input_ids": input_ids_int64,
-        "attention_mask": np.ones(input_ids_int64.shape, dtype=np.int64),
-    }
-    inputs.update(context.empty_past_key_values)
+    def run_window(window_tokens: np.ndarray) -> np.ndarray:
+        window_ids = window_tokens[None, :]
+        inputs = {
+            "input_ids": window_ids,
+            "attention_mask": np.ones(window_ids.shape, dtype=np.int64),
+        }
+        if pos_dtype is not None:
+            inputs["position_ids"] = np.arange(len(window_tokens), dtype=pos_dtype)[
+                None, :
+            ]
+        inputs.update(empty_kv)
+        return cast("np.ndarray", session.run(None, inputs)[0])[0]
 
-    outputs = session.run(None, inputs)
-    logits = cast("np.ndarray", outputs[0])  # [1, SeqLen, Vocab]
+    if effective_max_length is None or token_count <= effective_max_length:
+        logits = run_window(input_ids_int64)
+        mean_nll = _compute_nll_sum(logits[:-1, :], input_ids_int64[1:]) / (
+            token_count - 1
+        )
+        return PerplexityResult.from_mean_nll(mean_nll, token_count)
 
-    shift_logits = logits[0, :-1, :]  # [SeqLen-1, Vocab]
-    targets = input_ids_int64[0, 1:]  # [SeqLen-1]
+    assert effective_stride is not None
+    nll_sum = 0.0
+    scored = 0
+    prev_end = 0
+    for begin in range(0, token_count, effective_stride):
+        end = min(begin + effective_max_length, token_count)
+        logits = run_window(input_ids_int64[begin:end])
 
-    mean_nll = _compute_nll_sum(shift_logits, targets) / len(targets)
-    return PerplexityResult.from_mean_nll(mean_nll, token_count)
+        trg_start = max(prev_end, begin + 1)
+        if trg_start < end:
+            s_idx = trg_start - begin - 1
+            e_idx = end - begin - 1
+            targets = input_ids_int64[trg_start:end]
+            nll_sum += _compute_nll_sum(logits[s_idx:e_idx, :], targets)
+            scored += len(targets)
+        prev_end = end
+        if end == token_count:
+            break
+
+    return PerplexityResult.from_mean_nll(nll_sum / scored, token_count)
 
 
 def score_onnxruntime_baseline(
@@ -225,6 +293,7 @@ def score_onnxruntime_baseline(
         return PerplexityResult.too_short(token_count)
 
     session = context.ort_session
+    pos_dtype = _get_position_ids_dtype(context)
     input_ids_int64 = input_ids.astype(np.int64)
     past_key_values = dict(context.empty_past_key_values)
     output_names = [o.name for o in session.get_outputs()]
@@ -244,6 +313,8 @@ def score_onnxruntime_baseline(
             "input_ids": current_input_ids,
             "attention_mask": current_attention_mask,
         }
+        if pos_dtype is not None:
+            inputs["position_ids"] = np.array([[i]], dtype=pos_dtype)
         inputs.update(past_key_values)
 
         outputs = session.run(None, inputs)

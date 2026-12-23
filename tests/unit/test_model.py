@@ -16,6 +16,22 @@ def _patch_snapshot(path: Path) -> Any:
     )
 
 
+@pytest.fixture(autouse=True)
+def _disable_hf_pattern_discovery(
+    request: pytest.FixtureRequest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Prevent unit tests from making live HF API calls during load_model."""
+    if request.cls is TestDownloadPatterns:
+        return
+    monkeypatch.setattr(
+        model,
+        "_build_download_patterns",
+        lambda *_args, **_kwargs: None,
+        raising=False,
+    )
+
+
 _MINIMAL_HF_CONFIG: dict[str, Any] = {
     "hidden_size": 256,
     "model_type": "llama",
@@ -770,3 +786,212 @@ class TestGenAIConfigSynthesis:
 
         assert len(staged_paths) == 1
         assert not staged_paths[0].exists()
+
+
+class TestPositionIdsAndContextLength:
+    @pytest.mark.parametrize(
+        ("inputs", "expected"),
+        [
+            ([("input_ids", "tensor(int64)")], None),
+            (
+                [("input_ids", "tensor(int64)"), ("position_ids", "tensor(int64)")],
+                np.int64,
+            ),
+            (
+                [("input_ids", "tensor(int64)"), ("position_ids", "tensor(int32)")],
+                np.int32,
+            ),
+        ],
+    )
+    def test_position_ids_dtype_detection(
+        self,
+        inputs: list[tuple[str, str]],
+        expected: type[np.integer] | None,
+    ) -> None:
+        metas = []
+        for name, typ in inputs:
+            m = Mock()
+            m.name = name
+            m.type = typ
+            metas.append(m)
+        fake_session = Mock()
+        fake_session.get_inputs.return_value = metas
+
+        ctx = model.ModelContext(model_path="/fake", tokenizer=Mock())
+        with patch("onnxruntime.InferenceSession", return_value=fake_session):
+            result = ctx.position_ids_dtype
+
+        expected_dtype = np.dtype(expected) if expected is not None else None
+        assert result == expected_dtype
+
+    def test_load_model_populates_max_context_length_from_config(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        cfg = dict(_MINIMAL_HF_CONFIG, max_position_embeddings=4096)
+        _write_minimal_hf_repo(tmp_path, config=cfg)
+
+        with (
+            _patch_snapshot(tmp_path),
+            patch("tokenizers.Tokenizer.from_file", return_value=Mock()),
+        ):
+            ctx = model.load_model("fake/ctx", backend="onnxruntime_optimized")
+
+        assert ctx.max_context_length == 4096
+
+
+class TestDownloadPatterns:
+    def test_selects_default_onnx_and_shards_skipping_other_variants(self) -> None:
+        repo_files = [
+            "README.md",
+            ".gitattributes",
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "onnx/model.onnx",
+            "onnx/model.onnx_data",
+            "onnx/model.onnx_data_1",
+            "onnx/model_fp16.onnx",
+            "onnx/model_fp16.onnx_data",
+            "onnx/model_q4.onnx",
+            "onnx/model_q4.onnx_data",
+        ]
+        with patch("huggingface_hub.HfApi") as mock_api_cls:
+            mock_api_cls.return_value.list_repo_files.return_value = repo_files
+            patterns = model._build_download_patterns(
+                "fake/smol",
+                backend="onnxruntime_optimized",
+            )
+
+        assert patterns is not None
+        assert "onnx/model.onnx" in patterns
+        assert "onnx/model.onnx_data" in patterns
+        assert "onnx/model.onnx_data_1" in patterns
+        assert "config.json" in patterns
+        assert "tokenizer.json" in patterns
+        assert "tokenizer_config.json" in patterns
+        assert "onnx/model_fp16.onnx" not in patterns
+        assert "onnx/model_q4.onnx" not in patterns
+        assert "README.md" not in patterns
+
+    def test_uses_nested_genai_config_for_genai_backend(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        repo_files = [
+            "config.json",
+            "tokenizer.json",
+            "onnx/model.onnx",
+            "onnx/model.onnx_data",
+            "onnxruntime/cpu_and_mobile/cpu-int4/genai_config.json",
+            "onnxruntime/cpu_and_mobile/cpu-int4/model.onnx",
+            "onnxruntime/cuda/cuda-int4/genai_config.json",
+            "onnxruntime/cuda/cuda-int4/model.onnx",
+        ]
+        gc_path = tmp_path / "genai_config.json"
+        gc_path.write_text(
+            json.dumps({"model": {"decoder": {"filename": "model.onnx"}}}),
+        )
+        with (
+            patch("huggingface_hub.HfApi") as mock_api_cls,
+            patch("huggingface_hub.hf_hub_download", return_value=str(gc_path)),
+        ):
+            mock_api_cls.return_value.list_repo_files.return_value = repo_files
+            patterns = model._build_download_patterns(
+                "fake/qwen3",
+                backend="onnxruntime_genai",
+            )
+
+        assert patterns is not None
+        assert "onnxruntime/cpu_and_mobile/cpu-int4/genai_config.json" in patterns
+        assert "onnxruntime/cpu_and_mobile/cpu-int4/model.onnx" in patterns
+        assert "onnxruntime/cuda/cuda-int4/model.onnx" not in patterns
+        assert "onnx/model.onnx" not in patterns
+
+    def test_prefers_default_onnx_over_nested_genai_for_ort_backend(self) -> None:
+        repo_files = [
+            "config.json",
+            "tokenizer.json",
+            "onnx/model.onnx",
+            "onnx/model.onnx_data",
+            "onnxruntime/cpu_and_mobile/cpu-int4/genai_config.json",
+            "onnxruntime/cpu_and_mobile/cpu-int4/model.onnx",
+        ]
+        with patch("huggingface_hub.HfApi") as mock_api_cls:
+            mock_api_cls.return_value.list_repo_files.return_value = repo_files
+            patterns = model._build_download_patterns(
+                "fake/qwen3",
+                backend="onnxruntime_optimized",
+            )
+
+        assert patterns is not None
+        assert "onnx/model.onnx" in patterns
+        assert "onnx/model.onnx_data" in patterns
+        assert "onnxruntime/cpu_and_mobile/cpu-int4/model.onnx" not in patterns
+
+    def test_ignores_stale_genai_decoder_filename_missing_from_repo(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        repo_files = [
+            "config.json",
+            "tokenizer.json",
+            "genai_config.json",
+            "onnx/model_q4f16.onnx",
+            "onnx/model_q4f16.onnx_data",
+        ]
+        gc_path = tmp_path / "genai_config.json"
+        # Points at nonexistent model.onnx (matches Qwen3-0.6B-DQ-ONNX quirk).
+        gc_path.write_text(
+            json.dumps({"model": {"decoder": {"filename": "model.onnx"}}}),
+        )
+        with (
+            patch("huggingface_hub.HfApi") as mock_api_cls,
+            patch("huggingface_hub.hf_hub_download", return_value=str(gc_path)),
+        ):
+            mock_api_cls.return_value.list_repo_files.return_value = repo_files
+            patterns = model._build_download_patterns(
+                "fake/qwen3-dq",
+                backend="onnxruntime_genai",
+            )
+
+        assert patterns is not None
+        assert "onnx/model_q4f16.onnx" in patterns
+        assert "onnx/model_q4f16.onnx_data" in patterns
+
+    def test_returns_none_on_hf_api_error(self) -> None:
+        with patch("huggingface_hub.HfApi") as mock_api_cls:
+            mock_api_cls.return_value.list_repo_files.side_effect = OSError("offline")
+            patterns = model._build_download_patterns(
+                "fake/offline",
+                backend="onnxruntime_optimized",
+            )
+
+        assert patterns is None
+
+    def test_load_model_passes_allow_patterns_to_snapshot_download(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        _write_minimal_hf_repo(tmp_path)
+        expected_patterns = ["config.json", "tokenizer.json", "onnx/model.onnx"]
+        monkeypatch.setattr(
+            model,
+            "_build_download_patterns",
+            lambda *_args, **_kwargs: expected_patterns,
+            raising=False,
+        )
+        with (
+            patch(
+                "perplexity_calculator.model.snapshot_download",
+                return_value=str(tmp_path),
+            ) as mock_dl,
+            patch("tokenizers.Tokenizer.from_file", return_value=Mock()),
+        ):
+            model.load_model("fake/repo", backend="onnxruntime_optimized")
+
+        mock_dl.assert_called_once_with(
+            repo_id="fake/repo",
+            allow_patterns=expected_patterns,
+        )

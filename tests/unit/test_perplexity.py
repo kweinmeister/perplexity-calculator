@@ -84,6 +84,7 @@ class TestBosTokenControl:
         tok.encode.return_value = np.array([20], dtype=np.int32)
         ctx = ModelContext(model_path="/fake", tokenizer=tok, bos_token_id=0)
         session = Mock()
+        session.get_inputs.return_value = []
         vocab_size = 50
         logits = np.zeros((1, 2, vocab_size), dtype=np.float32)
         logits[0, 0, 20] = 10.0
@@ -152,6 +153,27 @@ class TestProcessLogitsChunk:
         assert count == 1
         assert np.isfinite(nll_sum)
         assert nll_sum == pytest.approx(np.log(vocab_size), rel=1e-4)
+
+    def test_extreme_and_128k_float16_logits_stay_finite(self) -> None:
+        uniform = np.zeros((2, 128_000), dtype=np.float16)
+        nll_u = perplexity._compute_nll_sum(uniform, np.zeros(2, dtype=np.int64))
+        assert np.isfinite(nll_u)
+        assert nll_u / 2 == pytest.approx(np.log(128_000), rel=1e-5)
+
+        extreme = np.array(
+            [[-1000.0, 0.0, 1000.0], [1000.0, -1000.0, 0.0]],
+            dtype=np.float32,
+        )
+        nll_e = perplexity._compute_nll_sum(extreme, np.array([0, 0]))
+        assert np.isfinite(nll_e)
+        assert nll_e / 2 == pytest.approx(1000.0, rel=1e-5)
+
+        peaked = np.full((2, 50_000), -100.0, dtype=np.float32)
+        peaked[0, 10] = 100.0
+        peaked[1, 20] = 100.0
+        nll_p = perplexity._compute_nll_sum(peaked, np.array([0, 1]))
+        assert np.isfinite(nll_p)
+        assert nll_p / 2 == pytest.approx(200.0, rel=1e-5)
 
     def test_does_not_mutate_global_sys_modules(self) -> None:
         assert not isinstance(sys.modules.get("onnxruntime_genai"), MagicMock)
@@ -391,3 +413,160 @@ class TestCalculatePerplexityBaseline:
         second_call_inputs = mock_context.ort_session.run.call_args_list[1].args[1]
         assert "past_key_values.present_block.key" in second_call_inputs
         assert "past_key_values.past_key_values_block.key" not in second_call_inputs
+
+
+class TestPositionIdsSupport:
+    @pytest.mark.parametrize(
+        ("ort_type", "expected_dtype"),
+        [("tensor(int64)", np.int64), ("tensor(int32)", np.int32)],
+    )
+    def test_score_optimized_passes_position_ids_when_required(
+        self,
+        ort_type: str,
+        expected_dtype: type[np.integer],
+    ) -> None:
+        del ort_type
+        ctx = Mock(spec=ModelContext)
+        ctx.tokenizer = Mock()
+        ctx.tokenizer.encode.return_value = np.array([10, 20, 30], dtype=np.int32)
+        ctx.ort_session = Mock()
+        ctx.empty_past_key_values = {}
+        ctx.position_ids_dtype = np.dtype(expected_dtype)
+        ctx.max_context_length = None
+        logits = np.zeros((1, 3, 40), dtype=np.float32)
+        ctx.ort_session.run.return_value = [logits]
+
+        perplexity.score_onnxruntime_optimized(ctx, "abc")
+
+        run_inputs = ctx.ort_session.run.call_args.args[1]
+        assert "position_ids" in run_inputs
+        assert run_inputs["position_ids"].dtype == expected_dtype
+        np.testing.assert_array_equal(
+            run_inputs["position_ids"],
+            np.array([[0, 1, 2]], dtype=expected_dtype),
+        )
+
+    def test_score_optimized_omits_position_ids_when_not_required(self) -> None:
+        ctx = Mock(spec=ModelContext)
+        ctx.tokenizer = Mock()
+        ctx.tokenizer.encode.return_value = np.array([10, 20, 30], dtype=np.int32)
+        ctx.ort_session = Mock()
+        ctx.empty_past_key_values = {}
+        ctx.position_ids_dtype = None
+        ctx.max_context_length = None
+        ctx.ort_session.run.return_value = [np.zeros((1, 3, 40), dtype=np.float32)]
+
+        perplexity.score_onnxruntime_optimized(ctx, "abc")
+
+        run_inputs = ctx.ort_session.run.call_args.args[1]
+        assert "position_ids" not in run_inputs
+
+    @pytest.mark.parametrize(
+        "expected_dtype",
+        [np.int64, np.int32],
+    )
+    def test_score_baseline_passes_step_position_ids_when_required(
+        self,
+        expected_dtype: type[np.integer],
+    ) -> None:
+        ctx = Mock(spec=ModelContext)
+        ctx.tokenizer = Mock()
+        ctx.tokenizer.encode.return_value = np.array([10, 20, 30], dtype=np.int32)
+        ctx.ort_session = Mock()
+        ctx.empty_past_key_values = {}
+        ctx.position_ids_dtype = np.dtype(expected_dtype)
+        out0 = Mock()
+        out0.name = "logits"
+        ctx.ort_session.get_outputs.return_value = [out0]
+        logits = np.zeros((1, 1, 40), dtype=np.float32)
+        ctx.ort_session.run.side_effect = [[logits], [logits]]
+
+        perplexity.score_onnxruntime_baseline(ctx, "abc")
+
+        first = ctx.ort_session.run.call_args_list[0].args[1]
+        second = ctx.ort_session.run.call_args_list[1].args[1]
+        assert first["position_ids"].dtype == expected_dtype
+        np.testing.assert_array_equal(
+            first["position_ids"],
+            np.array([[0]], dtype=expected_dtype),
+        )
+        np.testing.assert_array_equal(
+            second["position_ids"],
+            np.array([[1]], dtype=expected_dtype),
+        )
+
+
+class TestSlidingWindowScoring:
+    @staticmethod
+    def _make_context(tokens: list[int], vocab_size: int = 8) -> tuple[Mock, list[int]]:
+        ctx = Mock(spec=ModelContext)
+        ctx.tokenizer = Mock()
+        ctx.tokenizer.encode.return_value = np.array(tokens, dtype=np.int32)
+        ctx.ort_session = Mock()
+        ctx.empty_past_key_values = {}
+        ctx.position_ids_dtype = None
+        ctx.max_context_length = None
+        seen_lengths: list[int] = []
+
+        def fake_run(
+            _outputs: object,
+            inputs: dict[str, np.ndarray],
+        ) -> list[np.ndarray]:
+            ids = inputs["input_ids"]
+            seen_lengths.append(int(ids.shape[1]))
+            # Deterministic logits that depend on token value so shifting breaks parity.
+            logits = np.zeros((1, ids.shape[1], vocab_size), dtype=np.float32)
+            for pos in range(ids.shape[1]):
+                logits[0, pos, int(ids[0, pos]) % vocab_size] = 2.0
+            return [logits]
+
+        ctx.ort_session.run.side_effect = fake_run
+        return ctx, seen_lengths
+
+    def test_matches_single_pass_when_within_max_length(self) -> None:
+        tokens = [1, 2, 3, 4, 5, 6]
+        ctx_full, calls_full = self._make_context(tokens)
+        ctx_win, calls_win = self._make_context(tokens)
+
+        res_full = perplexity.score_onnxruntime_optimized(ctx_full, "x")
+        res_win = perplexity.score_onnxruntime_optimized(
+            ctx_win,
+            "x",
+            max_length=10,
+            stride=5,
+        )
+
+        assert res_win == res_full
+        assert calls_full == [6]
+        assert calls_win == [6]
+
+    def test_scores_every_token_once_with_overlapping_windows(self) -> None:
+        tokens = [1, 2, 3, 4, 5, 6, 7]
+        ctx, seen_lengths = self._make_context(tokens)
+        ctx.max_context_length = 4
+
+        result = perplexity.score_onnxruntime_optimized(ctx, "x")
+
+        # Windows: [0:4] (scores targets 1,2,3), [2:6] (4,5), [4:7] (6)
+        assert seen_lengths == [4, 4, 3]
+        assert result.token_count == 7
+        # Manual exact mean NLL: logits[pos] puts 2.0 at input_ids[pos] % 8.
+        # Every target i in 1..6 is predicted by token i-1 in its window.
+        nll_sum = 0.0
+        for i in range(1, 7):
+            row = np.zeros(8, dtype=np.float32)
+            row[tokens[i - 1] % 8] = 2.0
+            nll_sum += perplexity._compute_nll_sum(
+                row[None, :],
+                np.array([tokens[i] % 8]),
+            )
+        expected_mean = nll_sum / 6
+        assert result.mean_nll == pytest.approx(expected_mean, rel=1e-5)
+        assert result.perplexity == pytest.approx(np.exp(expected_mean), rel=1e-5)
+
+    def test_rejects_invalid_max_length_or_stride(self) -> None:
+        ctx, _ = self._make_context([1, 2, 3, 4])
+        with pytest.raises(ValueError, match="max_length"):
+            perplexity.score_onnxruntime_optimized(ctx, "x", max_length=1)
+        with pytest.raises(ValueError, match="stride"):
+            perplexity.score_onnxruntime_optimized(ctx, "x", max_length=3, stride=0)
