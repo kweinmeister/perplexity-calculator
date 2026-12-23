@@ -1,5 +1,6 @@
 import io
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, Mock, patch
@@ -10,6 +11,14 @@ import pytest
 import main
 import model
 
+_MINIMAL_HF_CONFIG: dict[str, Any] = {
+    "hidden_size": 256,
+    "model_type": "llama",
+    "num_attention_heads": 4,
+    "num_hidden_layers": 2,
+    "vocab_size": 1000,
+}
+
 
 def _make_fake_ctx(og_model: Any = None) -> model.ModelContext:
     return model.ModelContext(
@@ -19,6 +28,42 @@ def _make_fake_ctx(og_model: Any = None) -> model.ModelContext:
     )
 
 
+def _recording_load(
+    calls: list[tuple[str, bool]],
+    *,
+    og_model: Any = None,
+) -> Callable[..., model.ModelContext]:
+    def fake_load(model_id: str, *, load_genai: bool = True) -> model.ModelContext:
+        calls.append((model_id, load_genai))
+        return _make_fake_ctx(og_model=og_model)
+
+    return fake_load
+
+
+def _write_minimal_hf_repo(
+    root: Path,
+    *,
+    flat: bool = False,
+    config: dict[str, Any] | None = None,
+    onnx_filename: str = "model.onnx",
+    extra_onnx_files: tuple[str, ...] = (),
+) -> Path:
+    model_dir = root if flat else root / "onnx"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    onnx_path = model_dir / onnx_filename
+    onnx_path.parent.mkdir(parents=True, exist_ok=True)
+    onnx_path.write_bytes(b"onnx")
+    for extra in extra_onnx_files:
+        extra_path = model_dir / extra
+        extra_path.parent.mkdir(parents=True, exist_ok=True)
+        extra_path.write_bytes(b"data")
+    (root / "tokenizer.json").write_text("{}")
+    (root / "config.json").write_text(
+        json.dumps(_MINIMAL_HF_CONFIG if config is None else config)
+    )
+    return model_dir
+
+
 class TestMainCLI:
     def test_default_method_is_onnxruntime_optimized_without_loading_genai(
         self,
@@ -26,12 +71,7 @@ class TestMainCLI:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         load_calls: list[tuple[str, bool]] = []
-
-        def fake_load(model_id: str, *, load_genai: bool = True) -> model.ModelContext:
-            load_calls.append((model_id, load_genai))
-            return _make_fake_ctx(og_model=None)
-
-        monkeypatch.setattr(main, "load_model", fake_load)
+        monkeypatch.setattr(main, "load_model", _recording_load(load_calls))
         monkeypatch.setattr(
             main.perplexity,
             "calculate_perplexity_onnxruntime_optimized",
@@ -112,12 +152,11 @@ class TestMainCLI:
         capsys: pytest.CaptureFixture[str],
     ) -> None:
         load_calls: list[tuple[str, bool]] = []
-
-        def fake_load(model_id: str, *, load_genai: bool = True) -> model.ModelContext:
-            load_calls.append((model_id, load_genai))
-            return _make_fake_ctx(og_model=MagicMock())
-
-        monkeypatch.setattr(main, "load_model", fake_load)
+        monkeypatch.setattr(
+            main,
+            "load_model",
+            _recording_load(load_calls, og_model=MagicMock()),
+        )
         monkeypatch.setattr(
             main.perplexity,
             "calculate_perplexity_onnxruntime_genai",
@@ -228,11 +267,10 @@ class TestLoadModelFallbackTokenizer:
         root_tokenizer.write_text("{}")
 
         fake_raw_tokenizer = Mock()
-        fake_compiled_tokenizer = Mock()
         fake_encoded = Mock()
         fake_encoded.ids = [1, 2, 3]
-        fake_compiled_tokenizer.encode.return_value = fake_encoded
-        fake_raw_tokenizer.compile.return_value = fake_compiled_tokenizer
+        fake_raw_tokenizer.encode.return_value = fake_encoded
+        fake_raw_tokenizer.compile.return_value = fake_raw_tokenizer
 
         with (
             patch("main.snapshot_download", return_value=str(tmp_path)),
@@ -244,7 +282,6 @@ class TestLoadModelFallbackTokenizer:
             ctx = main.load_model("fake/model")
 
         mock_from_file.assert_called_once_with(str(root_tokenizer))
-        fake_raw_tokenizer.compile.assert_called_once_with()
         assert ctx.og_model is None
         assert ctx.model_path == str(onnx_dir)
         np.testing.assert_array_equal(
@@ -256,21 +293,7 @@ class TestLoadModelFallbackTokenizer:
         self,
         tmp_path: Path,
     ) -> None:
-        onnx_dir = tmp_path / "onnx"
-        onnx_dir.mkdir()
-        (onnx_dir / "model.onnx").write_bytes(b"onnx")
-        (tmp_path / "tokenizer.json").write_text("{}")
-        (tmp_path / "config.json").write_text(
-            json.dumps(
-                {
-                    "hidden_size": 256,
-                    "model_type": "llama",
-                    "num_attention_heads": 4,
-                    "num_hidden_layers": 2,
-                    "vocab_size": 1000,
-                },
-            ),
-        )
+        onnx_dir = _write_minimal_hf_repo(tmp_path)
 
         with (
             patch("main.snapshot_download", return_value=str(tmp_path)),
@@ -299,7 +322,7 @@ class TestGenAIConfigSynthesis:
             "vocab_size": 49152,
         }
 
-        result = main._build_genai_config(hf_cfg, "model.onnx")
+        result = main._build_genai_config(hf_cfg)
 
         assert result is not None
         assert result["model"]["type"] == "llama"
@@ -320,12 +343,8 @@ class TestGenAIConfigSynthesis:
 
     def test_build_genai_config_derives_defaults_and_list_eos(self) -> None:
         hf_cfg = {
+            **_MINIMAL_HF_CONFIG,
             "eos_token_id": [128001, 128009],
-            "hidden_size": 256,
-            "model_type": "llama",
-            "num_attention_heads": 4,
-            "num_hidden_layers": 2,
-            "vocab_size": 1000,
         }
 
         result = main._build_genai_config(hf_cfg)
@@ -337,6 +356,43 @@ class TestGenAIConfigSynthesis:
         assert result["model"]["decoder"]["num_key_value_heads"] == 4
         assert result["model"]["context_length"] == 2048
 
+    def test_build_genai_config_handles_null_optional_fields_and_empty_eos(
+        self,
+    ) -> None:
+        hf_cfg = {
+            **_MINIMAL_HF_CONFIG,
+            "num_key_value_heads": None,
+            "max_position_embeddings": None,
+            "head_dim": None,
+            "bos_token_id": None,
+            "eos_token_id": [],
+            "pad_token_id": None,
+        }
+
+        result = main._build_genai_config(hf_cfg)
+
+        assert result is not None
+        assert result["model"]["bos_token_id"] == 0
+        assert result["model"]["eos_token_id"] == 0
+        assert result["model"]["pad_token_id"] == 0
+        assert result["model"]["context_length"] == 2048
+        assert result["model"]["decoder"]["num_key_value_heads"] == 4
+        assert result["model"]["decoder"]["head_size"] == 64
+
+    def test_build_genai_config_rejects_indivisible_head_size_or_zero(self) -> None:
+        assert (
+            main._build_genai_config(
+                {**_MINIMAL_HF_CONFIG, "hidden_size": 250},
+            )
+            is None
+        )
+        assert (
+            main._build_genai_config(
+                {**_MINIMAL_HF_CONFIG, "head_dim": 0},
+            )
+            is None
+        )
+
     def test_build_genai_config_returns_none_when_incomplete(self) -> None:
         assert main._build_genai_config({"model_type": "llama"}) is None
 
@@ -344,30 +400,24 @@ class TestGenAIConfigSynthesis:
         self,
         tmp_path: Path,
     ) -> None:
-        onnx_dir = tmp_path / "onnx"
-        onnx_dir.mkdir()
-        (onnx_dir / "model.onnx").write_bytes(b"onnx")
-        (onnx_dir / "model.onnx_data").write_bytes(b"data")
-        (onnx_dir / "model_q4.onnx").write_bytes(b"q4")
+        _write_minimal_hf_repo(
+            tmp_path,
+            extra_onnx_files=("model.onnx_data", "model.onnx.data_0", "model_q4.onnx"),
+            config={
+                "bos_token_id": 0,
+                "eos_token_id": 0,
+                "head_dim": 64,
+                "hidden_size": 576,
+                "max_position_embeddings": 8192,
+                "model_type": "llama",
+                "num_attention_heads": 9,
+                "num_hidden_layers": 30,
+                "num_key_value_heads": 3,
+                "vocab_size": 49152,
+            },
+        )
         (tmp_path / "README.md").write_text("docs")
         (tmp_path / ".gitattributes").write_text("*")
-        (tmp_path / "tokenizer.json").write_text("{}")
-        (tmp_path / "config.json").write_text(
-            json.dumps(
-                {
-                    "bos_token_id": 0,
-                    "eos_token_id": 0,
-                    "head_dim": 64,
-                    "hidden_size": 576,
-                    "max_position_embeddings": 8192,
-                    "model_type": "llama",
-                    "num_attention_heads": 9,
-                    "num_hidden_layers": 30,
-                    "num_key_value_heads": 3,
-                    "vocab_size": 49152,
-                },
-            ),
-        )
 
         captured_path: list[Path] = []
         fake_og_model = Mock()
@@ -381,6 +431,7 @@ class TestGenAIConfigSynthesis:
             assert genai_cfg["model"]["decoder"]["filename"] == "model.onnx"
             assert (staged / "model.onnx").exists()
             assert (staged / "model.onnx_data").exists()
+            assert (staged / "model.onnx.data_0").exists()
             assert (staged / "tokenizer.json").exists()
             assert not (staged / "model_q4.onnx").exists()
             assert not (staged / "README.md").exists()
@@ -405,19 +456,7 @@ class TestGenAIConfigSynthesis:
         self,
         tmp_path: Path,
     ) -> None:
-        (tmp_path / "model.onnx").write_bytes(b"onnx")
-        (tmp_path / "tokenizer.json").write_text("{}")
-        (tmp_path / "config.json").write_text(
-            json.dumps(
-                {
-                    "hidden_size": 256,
-                    "model_type": "llama",
-                    "num_attention_heads": 4,
-                    "num_hidden_layers": 2,
-                    "vocab_size": 1000,
-                },
-            ),
-        )
+        _write_minimal_hf_repo(tmp_path, flat=True)
 
         with (
             patch("main.snapshot_download", return_value=str(tmp_path)),
@@ -439,7 +478,7 @@ class TestGenAIConfigSynthesis:
         existing_cfg = {"model": {"decoder": {"filename": "model_q4f16.onnx"}}}
         (onnx_dir / "genai_config.json").write_text(json.dumps(existing_cfg))
         (onnx_dir / "model_q4f16.onnx").write_bytes(b"onnx")
-        (onnx_dir / "model_q4f16.onnx_data").write_bytes(b"data")
+        (onnx_dir / "model_q4f16.onnx.data").write_bytes(b"data")
         (tmp_path / "tokenizer.json").write_text("{}")
 
         calls: list[Path] = []
@@ -452,7 +491,7 @@ class TestGenAIConfigSynthesis:
                 raise RuntimeError(msg)
             assert json.loads((p / "genai_config.json").read_text()) == existing_cfg
             assert (p / "model_q4f16.onnx").exists()
-            assert (p / "model_q4f16.onnx_data").exists()
+            assert (p / "model_q4f16.onnx.data").exists()
             assert (p / "tokenizer.json").exists()
             return Mock()
 
@@ -468,26 +507,64 @@ class TestGenAIConfigSynthesis:
 
         assert not calls[1].exists()
 
-    def test_load_model_cleans_up_staged_dir_and_falls_back_on_og_error(
+    def test_load_model_stages_relative_subdir_decoder_filename(
         self,
         tmp_path: Path,
     ) -> None:
         onnx_dir = tmp_path / "onnx"
         onnx_dir.mkdir()
+        existing_cfg = {"model": {"decoder": {"filename": "onnx/model.onnx"}}}
+        (tmp_path / "genai_config.json").write_text(json.dumps(existing_cfg))
         (onnx_dir / "model.onnx").write_bytes(b"onnx")
+        (onnx_dir / "model.onnx.data").write_bytes(b"data")
         (tmp_path / "tokenizer.json").write_text("{}")
-        (tmp_path / "config.json").write_text(
-            json.dumps(
-                {
-                    "hidden_size": 256,
-                    "model_type": "llama",
-                    "num_attention_heads": 4,
-                    "num_hidden_layers": 2,
-                    "vocab_size": 1000,
-                },
-            ),
-        )
 
+        calls: list[Path] = []
+
+        def fake_model_cls(path: str) -> Mock:
+            p = Path(path)
+            calls.append(p)
+            if len(calls) == 1:
+                msg = "External data path validation failed: escapes model directory"
+                raise RuntimeError(msg)
+            assert (p / "genai_config.json").exists()
+            assert (p / "onnx" / "model.onnx").exists()
+            assert (p / "onnx" / "model.onnx.data").exists()
+            assert (p / "tokenizer.json").exists()
+            return Mock()
+
+        with (
+            patch("main.snapshot_download", return_value=str(tmp_path)),
+            patch("main.og.Model", side_effect=fake_model_cls),
+            patch("main.og.Tokenizer", return_value=Mock()),
+            main.load_model("fake/rel-subdir") as ctx,
+        ):
+            assert calls[0] == tmp_path
+            assert Path(ctx.model_path) == calls[1]
+
+        assert not calls[1].exists()
+
+    def test_load_model_logs_when_default_onnx_missing_for_synthesis(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        _write_minimal_hf_repo(tmp_path, onnx_filename="model_q4f16.onnx")
+
+        with (
+            patch("main.snapshot_download", return_value=str(tmp_path)),
+            patch("tokenizers.Tokenizer.from_file", return_value=Mock()),
+        ):
+            ctx = main.load_model("fake/quantized-only")
+
+        assert ctx.og_model is None
+        assert "Cannot synthesize genai_config.json" in caplog.text
+
+    def test_load_model_cleans_up_staged_dir_and_falls_back_on_og_error(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        onnx_dir = _write_minimal_hf_repo(tmp_path)
         staged_paths: list[Path] = []
         fake_raw_tokenizer = Mock()
 
@@ -512,22 +589,7 @@ class TestGenAIConfigSynthesis:
         self,
         tmp_path: Path,
     ) -> None:
-        onnx_dir = tmp_path / "onnx"
-        onnx_dir.mkdir()
-        (onnx_dir / "model.onnx").write_bytes(b"onnx")
-        (tmp_path / "tokenizer.json").write_text("{}")
-        (tmp_path / "config.json").write_text(
-            json.dumps(
-                {
-                    "hidden_size": 256,
-                    "model_type": "llama",
-                    "num_attention_heads": 4,
-                    "num_hidden_layers": 2,
-                    "vocab_size": 1000,
-                },
-            ),
-        )
-
+        _write_minimal_hf_repo(tmp_path)
         staged_paths: list[Path] = []
 
         def capture_model(path: str) -> Mock:
