@@ -1,3 +1,5 @@
+from collections.abc import Generator
+
 import pytest
 
 import main
@@ -5,11 +7,11 @@ import model
 
 
 @pytest.fixture(scope="session")
-def loaded_model() -> tuple[model.ModelContext, str]:
+def loaded_model() -> Generator[tuple[model.ModelContext, str]]:
     """Fixture to load the model and tokenizer once for the entire test session."""
     model_id = "onnx-community/SmolLM2-135M-ONNX"
-    context = main.load_model(model_id)
-    return context, model_id
+    with main.load_model(model_id) as context:
+        yield context, model_id
 
 
 @pytest.fixture(
