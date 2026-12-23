@@ -39,6 +39,7 @@ def load_model(
 
     # Download the model artifacts
     model_path = snapshot_download(repo_id=model_id)
+    repo_root = model_path
     logger.info("Model artifacts available at: %s", model_path)
 
     # Determine the correct model directory
@@ -80,8 +81,14 @@ def load_model(
         try:
             from tokenizers import Tokenizer
 
-            tokenizer_json = os.path.join(model_path, "tokenizer.json")
-            if os.path.exists(tokenizer_json):
+            tokenizer_candidates = [os.path.join(model_path, "tokenizer.json")]
+            if repo_root != model_path:
+                tokenizer_candidates.append(os.path.join(repo_root, "tokenizer.json"))
+            tokenizer_json = next(
+                (path for path in tokenizer_candidates if os.path.exists(path)),
+                None,
+            )
+            if tokenizer_json is not None:
                 logger.info(
                     "Falling back to 'tokenizers' library using %s",
                     tokenizer_json,
@@ -157,21 +164,20 @@ def main() -> None:
 
     parser.add_argument(
         "--method",
-        default="onnxruntime_genai",
+        default="onnxruntime_optimized",
         help="Calculation method (suffix for calculate_perplexity_*)",
     )
 
     args = parser.parse_args()
 
     # Determine input text
-    if args.text:
+    if args.text is not None:
         text = args.text
     else:
         logger.info("Reading text from stdin (Ctrl+D to finish)...")
-        text = sys.stdin.read()
+        text = sys.stdin.read().removesuffix("\n").removesuffix("\r")
 
-    text = text.strip()
-    if not text:
+    if not text.strip():
         logger.error("Empty input text.")
         sys.exit(1)
 
@@ -193,15 +199,23 @@ def main() -> None:
         # This part separates model management from calculation
         context = load_model(args.model)
 
+        if args.method == "onnxruntime_genai" and context.og_model is None:
+            logger.error(
+                "Method 'onnxruntime_genai' requires an ONNX GenAI model, "
+                "but loading failed. Try '--method onnxruntime_optimized'.",
+            )
+            sys.exit(1)
+
         # Calculate Perplexity
         logger.info(
             "Calculating perplexity for %d chars using method: %s...",
             len(text),
             args.method,
         )
-        calc_fn(context, text)
+        ppl = calc_fn(context, text)
 
         # Final result stays on stdout for CLI piping
+        print(f"{ppl:.4f}")
 
     except KeyboardInterrupt:
         logger.info("Interrupted by user.")

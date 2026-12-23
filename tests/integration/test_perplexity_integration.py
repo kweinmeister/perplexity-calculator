@@ -34,6 +34,13 @@ def test_perplexity_functions(
     )
     expected_dict = test_case.get("perplexity")
 
+    # Skip GenAI method if the loaded model repo lacks genai_config.json
+    if (
+        calc_fn is perplexity.calculate_perplexity_onnxruntime_genai
+        and context.og_model is None
+    ):
+        pytest.skip(f"Model '{model_id}' does not provide an ONNX GenAI model")
+
     # Perform calculation
     actual = calc_fn(context, text)
     method_name = getattr(calc_fn, "__name__", "Unknown")
@@ -90,3 +97,21 @@ def test_perplexity_functions(
             model_id,
         )
         assert actual >= 1.0
+
+
+def test_backends_agree(
+    loaded_model: tuple[model.ModelContext, str],
+    test_case: dict,
+) -> None:
+    """Verify all available backends produce closely matching perplexity scores."""
+    context, _ = loaded_model
+    text = test_case.get("text")
+    assert text is not None
+
+    optimized = perplexity.calculate_perplexity_onnxruntime_optimized(context, text)
+    baseline = perplexity.calculate_perplexity_onnxruntime_baseline(context, text)
+    assert optimized == pytest.approx(baseline, rel=1e-3)
+
+    if context.og_model is not None:
+        genai = perplexity.calculate_perplexity_onnxruntime_genai(context, text)
+        assert genai == pytest.approx(optimized, rel=1e-3)
