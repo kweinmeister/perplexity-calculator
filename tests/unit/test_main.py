@@ -65,7 +65,7 @@ class TestMainCLI:
         load_calls: list[tuple[str, str | None]] = []
         monkeypatch.setattr(model, "load_model", _recording_load(load_calls))
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             lambda _ctx, _text, **_kwargs: _fake_result(8.9648),
         )
@@ -111,7 +111,7 @@ class TestMainCLI:
             lambda _model_id, **_kwargs: _make_fake_ctx(),
         )
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             fake_score,
         )
@@ -146,7 +146,7 @@ class TestMainCLI:
             lambda _model_id, **_kwargs: _make_fake_ctx(),
         )
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             fake_score,
         )
@@ -173,7 +173,7 @@ class TestMainCLI:
             _recording_load(load_calls, og_model=MagicMock()),
         )
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_genai",
             lambda _ctx, _text, **_kwargs: _fake_result(12.3456),
         )
@@ -208,7 +208,7 @@ class TestMainCLI:
             lambda _model_id, **_kwargs: _make_fake_ctx(og_model=MagicMock()),
         )
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_genai",
             fake_score,
         )
@@ -302,7 +302,7 @@ class TestMainCLI:
             lambda _model_id, **_kwargs: _make_fake_ctx(),
         )
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             lambda _ctx, _text, **_kwargs: _fake_result(
                 8.9648,
@@ -336,7 +336,7 @@ class TestMainCLI:
             lambda _model_id, **_kwargs: _make_fake_ctx(),
         )
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             lambda _ctx, _text, **_kwargs: _fake_result(
                 float("inf"),
@@ -384,7 +384,7 @@ class TestMainCLI:
             lambda _model_id, **_kwargs: _make_fake_ctx(),
         )
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             fake_score,
         )
@@ -427,7 +427,7 @@ class TestMainCLI:
 
         monkeypatch.setattr(model, "load_model", _recording_load(load_calls))
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             lambda _ctx, text, **_kwargs: scores[text],
         )
@@ -491,7 +491,7 @@ class TestMainCLI:
 
         monkeypatch.setattr(model, "load_model", _recording_load(load_calls))
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             lambda _ctx, text, **_kwargs: scores[text],
         )
@@ -551,7 +551,7 @@ class TestMainCLI:
             lambda _model_id, **_kwargs: _make_fake_ctx(),
         )
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             fake_score,
         )
@@ -635,7 +635,7 @@ class TestMainCLI:
             lambda _model_id, **_kwargs: _make_fake_ctx(bos_token_id=0),
         )
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             fake_score,
         )
@@ -692,7 +692,7 @@ class TestMainCLI:
             lambda _model_id, **_kwargs: _make_fake_ctx(bos_token_id=None),
         )
         monkeypatch.setitem(
-            main.perplexity.SCORERS,
+            main.perplexity.METHODS,
             "onnxruntime_optimized",
             lambda _ctx, _text, **_kwargs: _fake_result(2.0),
         )

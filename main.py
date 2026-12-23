@@ -141,7 +141,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--method",
         default="onnxruntime_optimized",
-        choices=list(perplexity.SCORERS),
+        choices=list(perplexity.METHODS),
         help="Calculation method",
     )
     parser.add_argument(
@@ -178,7 +178,7 @@ def main() -> None:
         logger.error("%s", e)
         sys.exit(1)
 
-    score_fn = perplexity.SCORERS[args.method]
+    score_fn = perplexity.METHODS[args.method]
     try:
         with model.load_model(args.model, backend=args.method) as context:
             if args.method == "onnxruntime_genai" and context.og_model is None:

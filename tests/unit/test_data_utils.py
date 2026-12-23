@@ -34,13 +34,18 @@ class TestDataUtils:
         assert data_utils.get_test_texts(data) == ["first", "second"]
 
     def test_run_batch_perplexity_calls_fn_for_each_text(self) -> None:
+        from perplexity import PerplexityResult
+
         ctx = model.ModelContext(model_path="/fake", tokenizer=Mock())
-        scores = {"a": 1.5, "bb": 2.5}
+        scores = {
+            "a": PerplexityResult(perplexity=1.5, token_count=2, mean_nll=0.4),
+            "bb": PerplexityResult(perplexity=2.5, token_count=3, mean_nll=0.9),
+        }
 
         results = data_utils.run_batch_perplexity(
             ctx,
             ["a", "bb"],
-            lambda _ctx, text: scores[text],
+            lambda _ctx, text, *, bos=None: scores[text],
         )
 
-        assert results == [1.5, 2.5]
+        assert results == [scores["a"], scores["bb"]]

@@ -1,6 +1,5 @@
 import logging
 import os
-from collections.abc import Callable
 
 import pytest
 
@@ -11,13 +10,13 @@ logger = logging.getLogger(__name__)
 
 
 @pytest.mark.parametrize(
-    ("method_name", "calc_fn"),
+    ("method_name", "score_fn"),
     list(perplexity.METHODS.items()),
 )
 def test_perplexity_functions(
     loaded_model: tuple[model.ModelContext, str],
     method_name: str,
-    calc_fn: Callable[[model.ModelContext, str], float],
+    score_fn: perplexity.Scorer,
     test_case: dict,
 ) -> None:
     """Test that calculates perplexity and checks against expectations (if any).
@@ -31,17 +30,16 @@ def test_perplexity_functions(
     )
     expected_dict = test_case.get("perplexity")
 
-    if (
-        calc_fn is perplexity.calculate_perplexity_onnxruntime_genai
-        and context.og_model is None
-    ):
+    if score_fn is perplexity.score_onnxruntime_genai and context.og_model is None:
         pytest.skip(f"Model '{model_id}' does not provide an ONNX GenAI model")
 
-    actual = calc_fn(context, text)
+    result = score_fn(context, text)
+    actual = result.perplexity
     logger.info("Method: %s", method_name)
     logger.info("Example: %s", description)
-    logger.info("Perplexity: %.4f", actual)
+    logger.info("Perplexity: %.4f (tokens=%d)", actual, result.token_count)
 
+    assert isinstance(result, perplexity.PerplexityResult)
     assert isinstance(actual, float)
 
     if expected_dict and model_id in expected_dict:
@@ -97,39 +95,32 @@ def test_backends_agree(
     text = test_case.get("text")
     assert text is not None
 
-    optimized = perplexity.calculate_perplexity_onnxruntime_optimized(context, text)
-    baseline = perplexity.calculate_perplexity_onnxruntime_baseline(context, text)
-    assert optimized == pytest.approx(baseline, rel=1e-3)
+    optimized = perplexity.score_onnxruntime_optimized(context, text)
+    baseline = perplexity.score_onnxruntime_baseline(context, text)
+    assert optimized.perplexity == pytest.approx(baseline.perplexity, rel=1e-3)
+    assert optimized.token_count == baseline.token_count
 
     if context.og_model is not None:
-        genai = perplexity.calculate_perplexity_onnxruntime_genai(context, text)
-        assert genai == pytest.approx(optimized, rel=1e-3)
+        genai = perplexity.score_onnxruntime_genai(context, text)
+        assert genai.perplexity == pytest.approx(optimized.perplexity, rel=1e-3)
+        assert genai.token_count == optimized.token_count
 
 
-def test_structured_scoring_and_bos_control(
+def test_bos_control(
     loaded_model: tuple[model.ModelContext, str],
 ) -> None:
-    """Verify structured results match METHODS and --bos affects 1-token scoring."""
+    """Verify --bos prepends BOS and enables 1-token scoring on SmolLM2."""
     context, model_id = loaded_model
-    sample = "Hello world! This is a short sentence."
-    result = perplexity.score_onnxruntime_optimized(context, sample)
-    ppl = perplexity.calculate_perplexity_onnxruntime_optimized(context, sample)
-    assert result.perplexity == pytest.approx(ppl, rel=1e-6)
-    assert result.token_count >= 2
-    assert result.mean_nll > 0.0
+    if model_id != model.DEFAULT_MODEL_ID:
+        pytest.skip(f"BOS expectation is specific to {model.DEFAULT_MODEL_ID}")
 
-    if model_id == model.DEFAULT_MODEL_ID:
-        assert context.bos_token_id == 0
-        without_bos = perplexity.score_onnxruntime_optimized(
-            context,
-            "Hello",
-            bos=False,
-        )
-        with_bos = perplexity.score_onnxruntime_optimized(context, "Hello", bos=True)
-        assert without_bos.token_count == 1
-        assert without_bos.perplexity == float("inf")
-        assert with_bos.token_count == 2
-        assert with_bos.perplexity < float("inf")
-        if context.og_model is not None:
-            genai_bos = perplexity.score_onnxruntime_genai(context, "Hello", bos=True)
-            assert genai_bos.perplexity == pytest.approx(with_bos.perplexity, rel=1e-3)
+    assert context.bos_token_id == 0
+    without_bos = perplexity.score_onnxruntime_optimized(context, "Hello", bos=False)
+    with_bos = perplexity.score_onnxruntime_optimized(context, "Hello", bos=True)
+    assert without_bos.token_count == 1
+    assert without_bos.perplexity == float("inf")
+    assert with_bos.token_count == 2
+    assert with_bos.perplexity < float("inf")
+    if context.og_model is not None:
+        genai_bos = perplexity.score_onnxruntime_genai(context, "Hello", bos=True)
+        assert genai_bos.perplexity == pytest.approx(with_bos.perplexity, rel=1e-3)

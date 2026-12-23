@@ -11,24 +11,11 @@ from model import ModelContext
 class TestMethodsRegistry:
     def test_exposes_all_backends(self) -> None:
         expected = {
-            "onnxruntime_optimized": (
-                perplexity.calculate_perplexity_onnxruntime_optimized
-            ),
-            "onnxruntime_genai": perplexity.calculate_perplexity_onnxruntime_genai,
-            "onnxruntime_baseline": (
-                perplexity.calculate_perplexity_onnxruntime_baseline
-            ),
-        }
-        assert expected == perplexity.METHODS
-
-    def test_scorers_registry_matches_methods(self) -> None:
-        expected = {
             "onnxruntime_optimized": perplexity.score_onnxruntime_optimized,
             "onnxruntime_genai": perplexity.score_onnxruntime_genai,
             "onnxruntime_baseline": perplexity.score_onnxruntime_baseline,
         }
-        assert expected == perplexity.SCORERS
-        assert list(perplexity.SCORERS) == list(perplexity.METHODS)
+        assert expected == perplexity.METHODS
 
 
 class TestBosTokenControl:
@@ -180,14 +167,18 @@ class TestCalculatePerplexityGenAI:
 
     def test_short_input(self, mock_context: Mock) -> None:
         mock_context.tokenizer.encode.return_value = np.array([123])  # Just one token
-        result = perplexity.calculate_perplexity_onnxruntime_genai(mock_context, "hi")
-        assert result == float("inf")
+        result = perplexity.score_onnxruntime_genai(mock_context, "hi")
+        assert result == perplexity.PerplexityResult(
+            perplexity=float("inf"),
+            token_count=1,
+            mean_nll=float("inf"),
+        )
 
     def test_missing_og_model_raises(self, mock_context: Mock) -> None:
         mock_context.og_model = None
         mock_context.tokenizer.encode.return_value = np.array([10, 20, 30])
         with pytest.raises(ValueError, match="ONNX GenAI model"):
-            perplexity.calculate_perplexity_onnxruntime_genai(mock_context, "hello")
+            perplexity.score_onnxruntime_genai(mock_context, "hello")
 
     @patch("onnxruntime_genai.GeneratorParams")
     @patch("onnxruntime_genai.Generator")
@@ -211,7 +202,7 @@ class TestCalculatePerplexityGenAI:
 
         mock_gen_instance.get_logits.side_effect = [fake_logits_1, fake_logits_2]
 
-        score = perplexity.calculate_perplexity_onnxruntime_genai(
+        result = perplexity.score_onnxruntime_genai(
             mock_context,
             "prediction text",
         )
@@ -221,7 +212,9 @@ class TestCalculatePerplexityGenAI:
         assert mock_generator_params_cls.called
         assert mock_generator_cls.called
         assert mock_gen_instance.append_tokens.call_count == 2
-        assert score == pytest.approx(np.exp(expected_nll), rel=1e-5)
+        assert result.token_count == 3
+        assert result.mean_nll == pytest.approx(expected_nll, rel=1e-5)
+        assert result.perplexity == pytest.approx(np.exp(expected_nll), rel=1e-5)
 
 
 class TestCalculatePerplexityOptimized:
@@ -235,11 +228,12 @@ class TestCalculatePerplexityOptimized:
 
     def test_short_input(self, mock_context: Mock) -> None:
         mock_context.tokenizer.encode.return_value = np.array([123])
-        result = perplexity.calculate_perplexity_onnxruntime_optimized(
-            mock_context,
-            "hi",
+        result = perplexity.score_onnxruntime_optimized(mock_context, "hi")
+        assert result == perplexity.PerplexityResult(
+            perplexity=float("inf"),
+            token_count=1,
+            mean_nll=float("inf"),
         )
-        assert result == float("inf")
         mock_context.ort_session.run.assert_not_called()
 
     def test_calculation_flow_and_session_inputs(self, mock_context: Mock) -> None:
@@ -253,13 +247,12 @@ class TestCalculatePerplexityOptimized:
 
         mock_context.ort_session.run.return_value = [logits]
 
-        score = perplexity.calculate_perplexity_onnxruntime_optimized(
-            mock_context,
-            "foo",
-        )
+        result = perplexity.score_onnxruntime_optimized(mock_context, "foo")
 
         expected_nll = float(np.log(1.0 + (vocab_size - 1) * np.exp(-10.0)))
-        assert score == pytest.approx(np.exp(expected_nll), rel=1e-5)
+        assert result.token_count == 3
+        assert result.mean_nll == pytest.approx(expected_nll, rel=1e-5)
+        assert result.perplexity == pytest.approx(np.exp(expected_nll), rel=1e-5)
 
         run_inputs = mock_context.ort_session.run.call_args.args[1]
         np.testing.assert_array_equal(
@@ -284,13 +277,10 @@ class TestCalculatePerplexityOptimized:
         logits = np.zeros((1, 2, vocab_size), dtype=np.float16)
         mock_context.ort_session.run.return_value = [logits]
 
-        score = perplexity.calculate_perplexity_onnxruntime_optimized(
-            mock_context,
-            "foo",
-        )
+        result = perplexity.score_onnxruntime_optimized(mock_context, "foo")
 
-        assert np.isfinite(score)
-        assert score == pytest.approx(vocab_size, rel=1e-3)
+        assert np.isfinite(result.perplexity)
+        assert result.perplexity == pytest.approx(vocab_size, rel=1e-3)
 
 
 class TestCalculatePerplexityBaseline:
@@ -306,11 +296,12 @@ class TestCalculatePerplexityBaseline:
 
     def test_short_input(self, mock_context: Mock) -> None:
         mock_context.tokenizer.encode.return_value = np.array([123])
-        result = perplexity.calculate_perplexity_onnxruntime_baseline(
-            mock_context,
-            "hi",
+        result = perplexity.score_onnxruntime_baseline(mock_context, "hi")
+        assert result == perplexity.PerplexityResult(
+            perplexity=float("inf"),
+            token_count=1,
+            mean_nll=float("inf"),
         )
-        assert result == float("inf")
         mock_context.ort_session.run.assert_not_called()
 
     def test_calculation_flow_analytical_and_masks(self, mock_context: Mock) -> None:
@@ -339,13 +330,15 @@ class TestCalculatePerplexityBaseline:
             [logits_2, kv_2],
         ]
 
-        score = perplexity.calculate_perplexity_onnxruntime_baseline(
+        result = perplexity.score_onnxruntime_baseline(
             mock_context,
             "prediction text",
         )
 
         expected_nll = float(np.log(1.0 + (vocab_size - 1) * np.exp(-10.0)))
-        assert score == pytest.approx(np.exp(expected_nll), rel=1e-5)
+        assert result.token_count == 3
+        assert result.mean_nll == pytest.approx(expected_nll, rel=1e-5)
+        assert result.perplexity == pytest.approx(np.exp(expected_nll), rel=1e-5)
         assert mock_context.ort_session.run.call_count == 2
 
         first_inputs = mock_context.ort_session.run.call_args_list[0].args[1]
@@ -391,13 +384,10 @@ class TestCalculatePerplexityBaseline:
             [logits, updated_kv],
         ]
 
-        score = perplexity.calculate_perplexity_onnxruntime_baseline(
-            mock_context,
-            "abc",
-        )
+        result = perplexity.score_onnxruntime_baseline(mock_context, "abc")
 
-        assert np.isfinite(score)
-        assert score == pytest.approx(70_000, rel=1e-3)
+        assert np.isfinite(result.perplexity)
+        assert result.perplexity == pytest.approx(70_000, rel=1e-3)
         second_call_inputs = mock_context.ort_session.run.call_args_list[1].args[1]
         assert "past_key_values.present_block.key" in second_call_inputs
         assert "past_key_values.past_key_values_block.key" not in second_call_inputs

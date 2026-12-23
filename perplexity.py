@@ -6,8 +6,6 @@ from typing import TYPE_CHECKING, Protocol, cast
 import numpy as np
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from model import ModelContext
 
 
@@ -48,6 +46,7 @@ class Scorer(Protocol):
         self,
         context: ModelContext,
         text: str,
+        /,
         *,
         bos: bool | None = None,
     ) -> PerplexityResult: ...
@@ -268,35 +267,8 @@ def score_onnxruntime_baseline(
     return PerplexityResult.from_mean_nll(nll_sum / count, token_count)
 
 
-def calculate_perplexity_onnxruntime_genai(context: ModelContext, text: str) -> float:
-    """Calculate perplexity sequentially using the ONNX Runtime GenAI API."""
-    return score_onnxruntime_genai(context, text).perplexity
-
-
-def calculate_perplexity_onnxruntime_optimized(
-    context: ModelContext,
-    text: str,
-) -> float:
-    """Calculate perplexity using single-pass ONNX Runtime inference."""
-    return score_onnxruntime_optimized(context, text).perplexity
-
-
-def calculate_perplexity_onnxruntime_baseline(
-    context: ModelContext,
-    text: str,
-) -> float:
-    """Calculate perplexity using sequential execution with manual KV caching."""
-    return score_onnxruntime_baseline(context, text).perplexity
-
-
-SCORERS: dict[str, Scorer] = {
+METHODS: dict[str, Scorer] = {
     "onnxruntime_optimized": score_onnxruntime_optimized,
     "onnxruntime_genai": score_onnxruntime_genai,
     "onnxruntime_baseline": score_onnxruntime_baseline,
-}
-
-METHODS: dict[str, Callable[[ModelContext, str], float]] = {
-    "onnxruntime_optimized": calculate_perplexity_onnxruntime_optimized,
-    "onnxruntime_genai": calculate_perplexity_onnxruntime_genai,
-    "onnxruntime_baseline": calculate_perplexity_onnxruntime_baseline,
 }
