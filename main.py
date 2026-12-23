@@ -125,49 +125,72 @@ def _link_or_copy(src: str, dst: str) -> None:
         shutil.copy2(real_src, dst)
 
 
-def _prepare_genai_model_dir(
-    repo_root: str,
-    model_dir: str,
-    onnx_filename: str = "model.onnx",
-) -> tuple[str, tempfile.TemporaryDirectory[str]] | None:
-    """Stage model files with a synthesized genai_config.json when absent."""
-    if os.path.exists(os.path.join(model_dir, "genai_config.json")):
-        return None
+_ROOT_CONFIG_FILES = (
+    "config.json",
+    "generation_config.json",
+    "merges.txt",
+    "special_tokens_map.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "vocab.json",
+    "genai_config.json",
+)
 
-    config_path = os.path.join(repo_root, "config.json")
-    onnx_path = os.path.join(model_dir, onnx_filename)
-    if not (os.path.exists(config_path) and os.path.exists(onnx_path)):
-        return None
 
+def _read_genai_onnx_filename(model_dir: str, default: str = "model.onnx") -> str:
+    """Read decoder.filename from genai_config.json if present."""
+    config_path = os.path.join(model_dir, "genai_config.json")
+    if not os.path.exists(config_path):
+        return default
     try:
         with open(config_path) as f:
-            hf_config = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        logger.warning(
-            "Failed to read %s for genai_config synthesis: %s", config_path, e
-        )
-        return None
+            data = json.load(f)
+        filename = data.get("model", {}).get("decoder", {}).get("filename")
+        return str(filename) if filename else default
+    except (OSError, json.JSONDecodeError):
+        return default
 
-    genai_config = _build_genai_config(hf_config, onnx_filename)
-    if genai_config is None:
+
+def _stage_genai_model_dir(
+    repo_root: str,
+    model_dir: str,
+    *,
+    genai_config: dict | None = None,
+    onnx_filename: str | None = None,
+) -> tuple[str, tempfile.TemporaryDirectory[str]] | None:
+    """Stage model and tokenizer files into one directory using hardlinks/copies.
+
+    When genai_config is provided, writes it into the staged directory instead
+    of linking an existing one. Only the target ONNX file and its external-data
+    shards are staged, avoiding unrelated quantization variants and repo docs.
+    """
+    filename = onnx_filename or _read_genai_onnx_filename(model_dir)
+    onnx_path = os.path.join(model_dir, filename)
+    if not os.path.exists(onnx_path):
         return None
 
     temp_dir = tempfile.TemporaryDirectory(prefix="ppl-genai-")
     try:
-        for entry in os.listdir(repo_root):
-            src = os.path.join(repo_root, entry)
-            if os.path.isfile(src):
-                _link_or_copy(src, os.path.join(temp_dir.name, entry))
+        for name in _ROOT_CONFIG_FILES:
+            if name == "genai_config.json" and genai_config is not None:
+                continue
+            for base in (model_dir, repo_root):
+                src = os.path.join(base, name)
+                dst = os.path.join(temp_dir.name, name)
+                if os.path.isfile(src) and not os.path.exists(dst):
+                    _link_or_copy(src, dst)
+                    break
 
         for entry in os.listdir(model_dir):
-            if entry == onnx_filename or entry.startswith(f"{onnx_filename}_"):
+            if entry == filename or entry.startswith(f"{filename}_"):
                 src = os.path.join(model_dir, entry)
                 dst = os.path.join(temp_dir.name, entry)
                 if os.path.isfile(src) and not os.path.exists(dst):
                     _link_or_copy(src, dst)
 
-        with open(os.path.join(temp_dir.name, "genai_config.json"), "w") as f:
-            json.dump(genai_config, f, indent=2)
+        if genai_config is not None:
+            with open(os.path.join(temp_dir.name, "genai_config.json"), "w") as f:
+                json.dump(genai_config, f, indent=2)
     except OSError:
         temp_dir.cleanup()
         raise
@@ -175,14 +198,80 @@ def _prepare_genai_model_dir(
     return temp_dir.name, temp_dir
 
 
+def _synthesize_genai_config(
+    repo_root: str,
+    onnx_filename: str = "model.onnx",
+) -> dict | None:
+    """Load HF config.json from repo_root and build a genai_config dict."""
+    config_path = os.path.join(repo_root, "config.json")
+    if not os.path.exists(config_path):
+        return None
+
+    try:
+        with open(config_path) as f:
+            hf_config = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning(
+            "Failed to read %s for genai_config synthesis: %s",
+            config_path,
+            e,
+        )
+        return None
+
+    return _build_genai_config(hf_config, onnx_filename)
+
+
+def _load_genai_model(
+    repo_root: str,
+    model_path: str,
+) -> tuple[og.Model | None, str, tempfile.TemporaryDirectory[str] | None]:
+    """Load og.Model, staging/synthesizing config when needed for HF cache repos."""
+    has_genai_config = os.path.exists(os.path.join(model_path, "genai_config.json"))
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
+
+    if has_genai_config:
+        try:
+            return og.Model(model_path), model_path, None
+        except (RuntimeError, OSError, ValueError) as e:
+            if "External data path" not in str(e):
+                logger.warning("Failed to load ONNX GenAI Model: %s", e)
+                return None, model_path, None
+            logger.info("Staging model files to resolve external-data path symlinks.")
+            staged = _stage_genai_model_dir(repo_root, model_path)
+    else:
+        genai_config = _synthesize_genai_config(repo_root)
+        if genai_config is None:
+            return None, model_path, None
+        staged = _stage_genai_model_dir(
+            repo_root,
+            model_path,
+            genai_config=genai_config,
+        )
+
+    if staged is None:
+        return None, model_path, None
+
+    staged_path, temp_dir = staged
+    logger.info("Staged ONNX GenAI model directory: %s", staged_path)
+    try:
+        return og.Model(staged_path), staged_path, temp_dir
+    except (RuntimeError, OSError, ValueError) as e:
+        logger.warning("Failed to load ONNX GenAI Model: %s", e)
+        temp_dir.cleanup()
+        return None, model_path, None
+
+
 def load_model(
     model_id: str = "onnx-community/SmolLM2-135M-ONNX",
+    *,
+    load_genai: bool = True,
 ) -> model.ModelContext:
     """Download the model-artifacts from Hugging Face and initializes the
     ModelContext with onnxruntime-genai Model and Tokenizer.
 
     Args:
         model_id (str): The Hugging Face repository ID.
+        load_genai (bool): Whether to initialize an onnxruntime-genai Model.
 
     Returns:
         model.ModelContext: The initialized model context.
@@ -215,36 +304,23 @@ def load_model(
         model_path = os.path.join(model_path, "onnx")
 
     # Load the model
-    logger.info("Initializing ONNX GenAI Model...")
     genai_model = None
     tokenizer = None
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
-    genai_load_path = model_path
 
-    if not os.path.exists(os.path.join(model_path, "genai_config.json")):
-        staged = _prepare_genai_model_dir(repo_root, model_path)
-        if staged is not None:
-            genai_load_path, temp_dir = staged
-            logger.info(
-                "Synthesized 'genai_config.json' in staged directory: %s",
-                genai_load_path,
-            )
-
-    try:
-        genai_model = og.Model(genai_load_path)
-    except (RuntimeError, OSError, ValueError) as e:
-        logger.warning("Failed to load ONNX GenAI Model: %s", e)
-        if temp_dir is not None:
-            temp_dir.cleanup()
-            temp_dir = None
-        # Identify if we can proceed without og.Model (e.g. using tokenizers + raw ORT)
-    else:
-        model_path = genai_load_path
+    if load_genai:
+        logger.info("Initializing ONNX GenAI Model...")
+        genai_model, model_path, temp_dir = _load_genai_model(repo_root, model_path)
 
     # Initialize tokenizer
     logger.info("Initializing Tokenizer...")
     if genai_model:
-        tokenizer = og.Tokenizer(genai_model)
+        try:
+            tokenizer = og.Tokenizer(genai_model)
+        except Exception:
+            if temp_dir is not None:
+                temp_dir.cleanup()
+            raise
     else:
         # Fallback to 'tokenizers' library
         try:
@@ -282,6 +358,8 @@ def load_model(
             logger.exception("Error loading fallback tokenizer")
 
     if tokenizer is None:
+        if temp_dir is not None:
+            temp_dir.cleanup()
         logger.error("Failed to initialize any tokenizer. Exiting.")
         sys.exit(1)
 
@@ -366,25 +444,27 @@ def main() -> None:
     try:
         # Load Model
         # This part separates model management from calculation
-        context = load_model(args.model)
+        with load_model(
+            args.model,
+            load_genai=(args.method == "onnxruntime_genai"),
+        ) as context:
+            if args.method == "onnxruntime_genai" and context.og_model is None:
+                logger.error(
+                    "Method 'onnxruntime_genai' requires an ONNX GenAI model, "
+                    "but loading failed. Try '--method onnxruntime_optimized'.",
+                )
+                sys.exit(1)
 
-        if args.method == "onnxruntime_genai" and context.og_model is None:
-            logger.error(
-                "Method 'onnxruntime_genai' requires an ONNX GenAI model, "
-                "but loading failed. Try '--method onnxruntime_optimized'.",
+            # Calculate Perplexity
+            logger.info(
+                "Calculating perplexity for %d chars using method: %s...",
+                len(text),
+                args.method,
             )
-            sys.exit(1)
+            ppl = calc_fn(context, text)
 
-        # Calculate Perplexity
-        logger.info(
-            "Calculating perplexity for %d chars using method: %s...",
-            len(text),
-            args.method,
-        )
-        ppl = calc_fn(context, text)
-
-        # Final result stays on stdout for CLI piping
-        print(f"{ppl:.4f}")
+            # Final result stays on stdout for CLI piping
+            print(f"{ppl:.4f}")
 
     except KeyboardInterrupt:
         logger.info("Interrupted by user.")

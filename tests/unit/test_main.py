@@ -1,7 +1,8 @@
 import io
 import json
 from pathlib import Path
-from unittest.mock import Mock, patch
+from typing import Any
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -10,15 +11,27 @@ import main
 import model
 
 
+def _make_fake_ctx(og_model: Any = None) -> model.ModelContext:
+    return model.ModelContext(
+        model_path="/fake/model",
+        tokenizer=Mock(),
+        og_model=og_model,
+    )
+
+
 class TestMainCLI:
-    def test_default_method_is_onnxruntime_optimized(
+    def test_default_method_is_onnxruntime_optimized_without_loading_genai(
         self,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        fake_ctx = Mock(spec=model.ModelContext)
-        fake_ctx.og_model = None
-        monkeypatch.setattr(main, "load_model", lambda _model_id: fake_ctx)
+        load_calls: list[tuple[str, bool]] = []
+
+        def fake_load(model_id: str, *, load_genai: bool = True) -> model.ModelContext:
+            load_calls.append((model_id, load_genai))
+            return _make_fake_ctx(og_model=None)
+
+        monkeypatch.setattr(main, "load_model", fake_load)
         monkeypatch.setattr(
             main.perplexity,
             "calculate_perplexity_onnxruntime_optimized",
@@ -29,20 +42,23 @@ class TestMainCLI:
         main.main()
 
         assert capsys.readouterr().out.strip() == "8.9648"
+        assert load_calls == [("onnx-community/SmolLM2-135M-ONNX", False)]
 
     def test_stdin_strips_single_trailing_newline(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        fake_ctx = Mock(spec=model.ModelContext)
-        fake_ctx.og_model = None
         received: list[str] = []
 
         def fake_calc(_ctx: model.ModelContext, text: str) -> float:
             received.append(text)
             return 44.6511
 
-        monkeypatch.setattr(main, "load_model", lambda _model_id: fake_ctx)
+        monkeypatch.setattr(
+            main,
+            "load_model",
+            lambda _model_id, **_kwargs: _make_fake_ctx(),
+        )
         monkeypatch.setattr(
             main.perplexity,
             "calculate_perplexity_onnxruntime_optimized",
@@ -63,15 +79,17 @@ class TestMainCLI:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        fake_ctx = Mock(spec=model.ModelContext)
-        fake_ctx.og_model = None
         received: list[str] = []
 
         def fake_calc(_ctx: model.ModelContext, text: str) -> float:
             received.append(text)
             return 2.0
 
-        monkeypatch.setattr(main, "load_model", lambda _model_id: fake_ctx)
+        monkeypatch.setattr(
+            main,
+            "load_model",
+            lambda _model_id, **_kwargs: _make_fake_ctx(),
+        )
         monkeypatch.setattr(
             main.perplexity,
             "calculate_perplexity_onnxruntime_optimized",
@@ -88,14 +106,18 @@ class TestMainCLI:
 
         assert received == ["    def f():\n        return 1\n"]
 
-    def test_prints_perplexity_to_stdout(
+    def test_prints_perplexity_to_stdout_with_genai_flag(
         self,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        fake_ctx = Mock(spec=model.ModelContext)
-        fake_ctx.og_model = Mock()
-        monkeypatch.setattr(main, "load_model", lambda _model_id: fake_ctx)
+        load_calls: list[tuple[str, bool]] = []
+
+        def fake_load(model_id: str, *, load_genai: bool = True) -> model.ModelContext:
+            load_calls.append((model_id, load_genai))
+            return _make_fake_ctx(og_model=MagicMock())
+
+        monkeypatch.setattr(main, "load_model", fake_load)
         monkeypatch.setattr(
             main.perplexity,
             "calculate_perplexity_onnxruntime_genai",
@@ -109,22 +131,24 @@ class TestMainCLI:
 
         main.main()
 
-        captured = capsys.readouterr()
-        assert captured.out.strip() == "12.3456"
+        assert capsys.readouterr().out.strip() == "12.3456"
+        assert load_calls == [("onnx-community/SmolLM2-135M-ONNX", True)]
 
     def test_preserves_leading_and_trailing_whitespace(
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        fake_ctx = Mock(spec=model.ModelContext)
-        fake_ctx.og_model = Mock()
         received: list[str] = []
 
         def fake_calc(_ctx: model.ModelContext, text: str) -> float:
             received.append(text)
             return 2.0
 
-        monkeypatch.setattr(main, "load_model", lambda _model_id: fake_ctx)
+        monkeypatch.setattr(
+            main,
+            "load_model",
+            lambda _model_id, **_kwargs: _make_fake_ctx(og_model=MagicMock()),
+        )
         monkeypatch.setattr(
             main.perplexity,
             "calculate_perplexity_onnxruntime_genai",
@@ -157,7 +181,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main,
             "load_model",
-            lambda _model_id: pytest.fail("load_model should not be called"),
+            lambda _model_id, **_kwargs: pytest.fail("load_model should not be called"),
         )
         monkeypatch.setattr(main.sys, "argv", ["main.py", ""])
 
@@ -173,10 +197,11 @@ class TestMainCLI:
         capsys: pytest.CaptureFixture[str],
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        fake_ctx = Mock(spec=model.ModelContext)
-        fake_ctx.tokenizer = Mock()
-        fake_ctx.og_model = None
-        monkeypatch.setattr(main, "load_model", lambda _model_id: fake_ctx)
+        monkeypatch.setattr(
+            main,
+            "load_model",
+            lambda _model_id, **_kwargs: _make_fake_ctx(og_model=None),
+        )
         monkeypatch.setattr(
             main.sys,
             "argv",
@@ -226,6 +251,37 @@ class TestLoadModelFallbackTokenizer:
             ctx.tokenizer.encode("hi"),
             np.array([1, 2, 3], dtype=np.int32),
         )
+
+    def test_load_genai_false_skips_og_model_and_staging(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        onnx_dir = tmp_path / "onnx"
+        onnx_dir.mkdir()
+        (onnx_dir / "model.onnx").write_bytes(b"onnx")
+        (tmp_path / "tokenizer.json").write_text("{}")
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "hidden_size": 256,
+                    "model_type": "llama",
+                    "num_attention_heads": 4,
+                    "num_hidden_layers": 2,
+                    "vocab_size": 1000,
+                },
+            ),
+        )
+
+        with (
+            patch("main.snapshot_download", return_value=str(tmp_path)),
+            patch("main.og.Model") as mock_og_model,
+            patch("tokenizers.Tokenizer.from_file", return_value=Mock()),
+        ):
+            ctx = main.load_model("fake/smollm", load_genai=False)
+
+        mock_og_model.assert_not_called()
+        assert ctx.og_model is None
+        assert ctx.model_path == str(onnx_dir)
 
 
 class TestGenAIConfigSynthesis:
@@ -284,7 +340,7 @@ class TestGenAIConfigSynthesis:
     def test_build_genai_config_returns_none_when_incomplete(self) -> None:
         assert main._build_genai_config({"model_type": "llama"}) is None
 
-    def test_load_model_stages_genai_config_when_missing(
+    def test_load_model_stages_genai_config_when_missing_and_cleans_up_on_exit(
         self,
         tmp_path: Path,
     ) -> None:
@@ -293,6 +349,8 @@ class TestGenAIConfigSynthesis:
         (onnx_dir / "model.onnx").write_bytes(b"onnx")
         (onnx_dir / "model.onnx_data").write_bytes(b"data")
         (onnx_dir / "model_q4.onnx").write_bytes(b"q4")
+        (tmp_path / "README.md").write_text("docs")
+        (tmp_path / ".gitattributes").write_text("*")
         (tmp_path / "tokenizer.json").write_text("{}")
         (tmp_path / "config.json").write_text(
             json.dumps(
@@ -311,34 +369,104 @@ class TestGenAIConfigSynthesis:
             ),
         )
 
-        captured_path: list[str] = []
+        captured_path: list[Path] = []
         fake_og_model = Mock()
         fake_og_tok = Mock()
 
         def fake_model_cls(path: str) -> Mock:
-            captured_path.append(path)
             staged = Path(path)
-            assert (staged / "genai_config.json").exists()
+            captured_path.append(staged)
+            genai_cfg = json.loads((staged / "genai_config.json").read_text())
+            assert genai_cfg["model"]["type"] == "llama"
+            assert genai_cfg["model"]["decoder"]["filename"] == "model.onnx"
             assert (staged / "model.onnx").exists()
             assert (staged / "model.onnx_data").exists()
             assert (staged / "tokenizer.json").exists()
             assert not (staged / "model_q4.onnx").exists()
+            assert not (staged / "README.md").exists()
+            assert not (staged / ".gitattributes").exists()
             return fake_og_model
 
         with (
             patch("main.snapshot_download", return_value=str(tmp_path)),
             patch("main.og.Model", side_effect=fake_model_cls),
             patch("main.og.Tokenizer", return_value=fake_og_tok),
+            main.load_model("fake/smollm") as ctx,
         ):
-            ctx = main.load_model("fake/smollm")
+            assert len(captured_path) == 1
+            assert ctx.og_model is fake_og_model
+            assert ctx.tokenizer is fake_og_tok
+            assert Path(ctx.model_path) == captured_path[0]
+            assert captured_path[0].exists()
 
-        assert len(captured_path) == 1
-        assert ctx.og_model is fake_og_model
-        assert ctx.tokenizer is fake_og_tok
-        assert ctx.model_path == captured_path[0]
-        assert ctx._temp_dir is not None
-        assert Path(ctx.model_path).exists()
-        ctx._temp_dir.cleanup()
+        assert not captured_path[0].exists()
+
+    def test_load_model_stages_flat_layout_without_double_linking(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        (tmp_path / "model.onnx").write_bytes(b"onnx")
+        (tmp_path / "tokenizer.json").write_text("{}")
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "hidden_size": 256,
+                    "model_type": "llama",
+                    "num_attention_heads": 4,
+                    "num_hidden_layers": 2,
+                    "vocab_size": 1000,
+                },
+            ),
+        )
+
+        with (
+            patch("main.snapshot_download", return_value=str(tmp_path)),
+            patch("main.og.Model", return_value=Mock()) as mock_model,
+            patch("main.og.Tokenizer", return_value=Mock()),
+            main.load_model("fake/flat") as ctx,
+        ):
+            staged = Path(ctx.model_path)
+            mock_model.assert_called_once_with(str(staged))
+            assert (staged / "genai_config.json").exists()
+            assert (staged / "model.onnx").exists()
+
+    def test_load_model_retries_with_staged_dir_on_external_data_error(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        onnx_dir = tmp_path / "onnx"
+        onnx_dir.mkdir()
+        existing_cfg = {"model": {"decoder": {"filename": "model_q4f16.onnx"}}}
+        (onnx_dir / "genai_config.json").write_text(json.dumps(existing_cfg))
+        (onnx_dir / "model_q4f16.onnx").write_bytes(b"onnx")
+        (onnx_dir / "model_q4f16.onnx_data").write_bytes(b"data")
+        (tmp_path / "tokenizer.json").write_text("{}")
+
+        calls: list[Path] = []
+
+        def fake_model_cls(path: str) -> Mock:
+            p = Path(path)
+            calls.append(p)
+            if len(calls) == 1:
+                msg = "External data path validation failed: escapes model directory"
+                raise RuntimeError(msg)
+            assert json.loads((p / "genai_config.json").read_text()) == existing_cfg
+            assert (p / "model_q4f16.onnx").exists()
+            assert (p / "model_q4f16.onnx_data").exists()
+            assert (p / "tokenizer.json").exists()
+            return Mock()
+
+        with (
+            patch("main.snapshot_download", return_value=str(tmp_path)),
+            patch("main.og.Model", side_effect=fake_model_cls),
+            patch("main.og.Tokenizer", return_value=Mock()),
+            main.load_model("fake/existing-cfg") as ctx,
+        ):
+            assert calls[0] == onnx_dir
+            assert Path(ctx.model_path) == calls[1]
+            assert calls[1] != onnx_dir
+
+        assert not calls[1].exists()
 
     def test_load_model_cleans_up_staged_dir_and_falls_back_on_og_error(
         self,
@@ -378,5 +506,41 @@ class TestGenAIConfigSynthesis:
         assert len(staged_paths) == 1
         assert not staged_paths[0].exists()
         assert ctx.og_model is None
-        assert ctx._temp_dir is None
         assert ctx.model_path == str(onnx_dir)
+
+    def test_load_model_cleans_up_staged_dir_when_og_tokenizer_fails(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        onnx_dir = tmp_path / "onnx"
+        onnx_dir.mkdir()
+        (onnx_dir / "model.onnx").write_bytes(b"onnx")
+        (tmp_path / "tokenizer.json").write_text("{}")
+        (tmp_path / "config.json").write_text(
+            json.dumps(
+                {
+                    "hidden_size": 256,
+                    "model_type": "llama",
+                    "num_attention_heads": 4,
+                    "num_hidden_layers": 2,
+                    "vocab_size": 1000,
+                },
+            ),
+        )
+
+        staged_paths: list[Path] = []
+
+        def capture_model(path: str) -> Mock:
+            staged_paths.append(Path(path))
+            return Mock()
+
+        with (
+            patch("main.snapshot_download", return_value=str(tmp_path)),
+            patch("main.og.Model", side_effect=capture_model),
+            patch("main.og.Tokenizer", side_effect=RuntimeError("bad tokenizer")),
+            pytest.raises(RuntimeError, match="bad tokenizer"),
+        ):
+            main.load_model("fake/bad-tok")
+
+        assert len(staged_paths) == 1
+        assert not staged_paths[0].exists()

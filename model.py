@@ -3,7 +3,7 @@ import logging
 import os
 import tempfile
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Self
 
 import numpy as np
 import onnxruntime as ort
@@ -26,6 +26,18 @@ class ModelContext:
         default=None,
         init=False,
     )
+
+    def close(self) -> None:
+        """Release any temporary staging directory held by this context."""
+        if self._temp_dir is not None:
+            self._temp_dir.cleanup()
+            self._temp_dir = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.close()
 
     @property
     def ort_session(self) -> ort.InferenceSession:
