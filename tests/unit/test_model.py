@@ -26,7 +26,7 @@ def _disable_hf_pattern_discovery(
         return
     monkeypatch.setattr(
         model,
-        "_build_download_patterns",
+        "_discover_download_plan",
         lambda *_args, **_kwargs: None,
         raising=False,
     )
@@ -819,10 +819,13 @@ class TestPositionIdsAndContextLength:
 
         ctx = model.ModelContext(model_path="/fake", tokenizer=Mock())
         with patch("onnxruntime.InferenceSession", return_value=fake_session):
-            result = ctx.position_ids_dtype
+            first = ctx.position_ids_dtype
+            second = ctx.position_ids_dtype
 
         expected_dtype = np.dtype(expected) if expected is not None else None
-        assert result == expected_dtype
+        assert first == expected_dtype
+        assert second == expected_dtype
+        fake_session.get_inputs.assert_called_once()
 
     def test_load_model_populates_max_context_length_from_config(
         self,
@@ -839,6 +842,23 @@ class TestPositionIdsAndContextLength:
 
         assert ctx.max_context_length == 4096
 
+    def test_load_model_populates_max_context_length_from_genai_config(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        onnx_dir = _write_minimal_hf_repo(tmp_path)
+        (onnx_dir / "genai_config.json").write_text(
+            json.dumps({"model": {"context_length": 2048}}),
+        )
+
+        with (
+            _patch_snapshot(tmp_path),
+            patch("tokenizers.Tokenizer.from_file", return_value=Mock()),
+        ):
+            ctx = model.load_model("fake/genai-ctx", backend="onnxruntime_optimized")
+
+        assert ctx.max_context_length == 2048
+
 
 class TestDownloadPatterns:
     def test_selects_default_onnx_and_shards_skipping_other_variants(self) -> None:
@@ -850,33 +870,54 @@ class TestDownloadPatterns:
             "tokenizer_config.json",
             "onnx/model.onnx",
             "onnx/model.onnx_data",
-            "onnx/model.onnx_data_1",
+            "onnx/model.onnx.data",
+            "onnx/model.onnx.data_0",
             "onnx/model_fp16.onnx",
             "onnx/model_fp16.onnx_data",
             "onnx/model_q4.onnx",
             "onnx/model_q4.onnx_data",
+            "onnx/genai_config.json",
         ]
         with patch("huggingface_hub.HfApi") as mock_api_cls:
             mock_api_cls.return_value.list_repo_files.return_value = repo_files
-            patterns = model._build_download_patterns(
+            plan = model._discover_download_plan(
                 "fake/smol",
                 backend="onnxruntime_optimized",
             )
 
-        assert patterns is not None
-        assert "onnx/model.onnx" in patterns
-        assert "onnx/model.onnx_data" in patterns
-        assert "onnx/model.onnx_data_1" in patterns
-        assert "config.json" in patterns
-        assert "tokenizer.json" in patterns
-        assert "tokenizer_config.json" in patterns
-        assert "onnx/model_fp16.onnx" not in patterns
-        assert "onnx/model_q4.onnx" not in patterns
-        assert "README.md" not in patterns
+        assert plan is not None
+        assert plan.model_subdir == "onnx"
+        assert "onnx/model.onnx" in plan.patterns
+        assert "onnx/model.onnx_data" in plan.patterns
+        assert "onnx/model.onnx.data" in plan.patterns
+        assert "onnx/model.onnx.data_0" in plan.patterns
+        assert "config.json" in plan.patterns
+        assert "tokenizer.json" in plan.patterns
+        assert "tokenizer_config.json" in plan.patterns
+        assert "onnx/genai_config.json" not in plan.patterns
+        assert "onnx/model_fp16.onnx" not in plan.patterns
+        assert "onnx/model_q4.onnx" not in plan.patterns
+        assert "README.md" not in plan.patterns
 
-    def test_uses_nested_genai_config_for_genai_backend(
+    def test_selects_root_model_onnx_fallback(self) -> None:
+        repo_files = ["config.json", "tokenizer.json", "model.onnx", "model_q4.onnx"]
+        with patch("huggingface_hub.HfApi") as mock_api_cls:
+            mock_api_cls.return_value.list_repo_files.return_value = repo_files
+            plan = model._discover_download_plan(
+                "fake/flat",
+                backend="onnxruntime_optimized",
+            )
+
+        assert plan is not None
+        assert plan.model_subdir is None
+        assert "model.onnx" in plan.patterns
+        assert "model_q4.onnx" not in plan.patterns
+
+    @pytest.mark.parametrize("backend", ["onnxruntime_genai", None])
+    def test_uses_nested_genai_config_for_genai_or_default_backend(
         self,
         tmp_path: Path,
+        backend: str | None,
     ) -> None:
         repo_files = [
             "config.json",
@@ -897,16 +938,14 @@ class TestDownloadPatterns:
             patch("huggingface_hub.hf_hub_download", return_value=str(gc_path)),
         ):
             mock_api_cls.return_value.list_repo_files.return_value = repo_files
-            patterns = model._build_download_patterns(
-                "fake/qwen3",
-                backend="onnxruntime_genai",
-            )
+            plan = model._discover_download_plan("fake/qwen3", backend=backend)
 
-        assert patterns is not None
-        assert "onnxruntime/cpu_and_mobile/cpu-int4/genai_config.json" in patterns
-        assert "onnxruntime/cpu_and_mobile/cpu-int4/model.onnx" in patterns
-        assert "onnxruntime/cuda/cuda-int4/model.onnx" not in patterns
-        assert "onnx/model.onnx" not in patterns
+        assert plan is not None
+        assert plan.model_subdir == "onnxruntime/cpu_and_mobile/cpu-int4"
+        assert "onnxruntime/cpu_and_mobile/cpu-int4/genai_config.json" in plan.patterns
+        assert "onnxruntime/cpu_and_mobile/cpu-int4/model.onnx" in plan.patterns
+        assert "onnxruntime/cuda/cuda-int4/model.onnx" not in plan.patterns
+        assert "onnx/model.onnx" not in plan.patterns
 
     def test_prefers_default_onnx_over_nested_genai_for_ort_backend(self) -> None:
         repo_files = [
@@ -919,17 +958,46 @@ class TestDownloadPatterns:
         ]
         with patch("huggingface_hub.HfApi") as mock_api_cls:
             mock_api_cls.return_value.list_repo_files.return_value = repo_files
-            patterns = model._build_download_patterns(
+            plan = model._discover_download_plan(
                 "fake/qwen3",
                 backend="onnxruntime_optimized",
             )
 
-        assert patterns is not None
-        assert "onnx/model.onnx" in patterns
-        assert "onnx/model.onnx_data" in patterns
-        assert "onnxruntime/cpu_and_mobile/cpu-int4/model.onnx" not in patterns
+        assert plan is not None
+        assert plan.model_subdir == "onnx"
+        assert "onnx/model.onnx" in plan.patterns
+        assert "onnx/model.onnx_data" in plan.patterns
+        assert "onnxruntime/cpu_and_mobile/cpu-int4/model.onnx" not in plan.patterns
 
-    def test_ignores_stale_genai_decoder_filename_missing_from_repo(
+    def test_normalizes_root_genai_config_dot_slash_filename(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        repo_files = [
+            "config.json",
+            "tokenizer.json",
+            "genai_config.json",
+            "model.onnx",
+        ]
+        gc_path = tmp_path / "genai_config.json"
+        gc_path.write_text(
+            json.dumps({"model": {"decoder": {"filename": "./model.onnx"}}}),
+        )
+        with (
+            patch("huggingface_hub.HfApi") as mock_api_cls,
+            patch("huggingface_hub.hf_hub_download", return_value=str(gc_path)),
+        ):
+            mock_api_cls.return_value.list_repo_files.return_value = repo_files
+            plan = model._discover_download_plan(
+                "fake/dot-slash",
+                backend="onnxruntime_genai",
+            )
+
+        assert plan is not None
+        assert "genai_config.json" in plan.patterns
+        assert "model.onnx" in plan.patterns
+
+    def test_ignores_stale_genai_decoder_filename_and_excludes_stale_config(
         self,
         tmp_path: Path,
     ) -> None:
@@ -950,48 +1018,98 @@ class TestDownloadPatterns:
             patch("huggingface_hub.hf_hub_download", return_value=str(gc_path)),
         ):
             mock_api_cls.return_value.list_repo_files.return_value = repo_files
-            patterns = model._build_download_patterns(
+            plan = model._discover_download_plan(
                 "fake/qwen3-dq",
                 backend="onnxruntime_genai",
             )
 
-        assert patterns is not None
-        assert "onnx/model_q4f16.onnx" in patterns
-        assert "onnx/model_q4f16.onnx_data" in patterns
+        assert plan is not None
+        assert plan.model_subdir == "onnx"
+        assert "onnx/model_q4f16.onnx" in plan.patterns
+        assert "onnx/model_q4f16.onnx_data" in plan.patterns
+        assert "genai_config.json" not in plan.patterns
+
+    def test_returns_none_on_hf_hub_download_error(self) -> None:
+        repo_files = [
+            "config.json",
+            "tokenizer.json",
+            "genai_config.json",
+            "onnx/model.onnx",
+        ]
+        with (
+            patch("huggingface_hub.HfApi") as mock_api_cls,
+            patch(
+                "huggingface_hub.hf_hub_download",
+                side_effect=OSError("transient error"),
+            ),
+        ):
+            mock_api_cls.return_value.list_repo_files.return_value = repo_files
+            plan = model._discover_download_plan(
+                "fake/transient",
+                backend="onnxruntime_genai",
+            )
+
+        assert plan is None
 
     def test_returns_none_on_hf_api_error(self) -> None:
         with patch("huggingface_hub.HfApi") as mock_api_cls:
             mock_api_cls.return_value.list_repo_files.side_effect = OSError("offline")
-            patterns = model._build_download_patterns(
+            plan = model._discover_download_plan(
                 "fake/offline",
                 backend="onnxruntime_optimized",
             )
 
-        assert patterns is None
+        assert plan is None
 
-    def test_load_model_passes_allow_patterns_to_snapshot_download(
+    def test_load_model_uses_nested_model_subdir_from_download_plan(
         self,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        _write_minimal_hf_repo(tmp_path)
-        expected_patterns = ["config.json", "tokenizer.json", "onnx/model.onnx"]
+        nested = tmp_path / "onnxruntime" / "cpu_and_mobile" / "cpu-int4"
+        nested.mkdir(parents=True)
+        (nested / "model.onnx").write_bytes(b"onnx")
+        (nested / "genai_config.json").write_text(
+            json.dumps(
+                {
+                    "model": {
+                        "context_length": 4096,
+                        "decoder": {"filename": "model.onnx"},
+                    },
+                },
+            ),
+        )
+        (tmp_path / "tokenizer.json").write_text("{}")
+
+        plan = model._DownloadPlan(
+            patterns=[
+                "tokenizer.json",
+                "onnxruntime/cpu_and_mobile/cpu-int4/genai_config.json",
+                "onnxruntime/cpu_and_mobile/cpu-int4/model.onnx",
+            ],
+            model_subdir="onnxruntime/cpu_and_mobile/cpu-int4",
+        )
         monkeypatch.setattr(
             model,
-            "_build_download_patterns",
-            lambda *_args, **_kwargs: expected_patterns,
-            raising=False,
+            "_discover_download_plan",
+            lambda *_args, **_kwargs: plan,
         )
         with (
             patch(
                 "perplexity_calculator.model.snapshot_download",
                 return_value=str(tmp_path),
             ) as mock_dl,
-            patch("tokenizers.Tokenizer.from_file", return_value=Mock()),
+            patch("onnxruntime_genai.Model") as mock_og_model,
+            patch("onnxruntime_genai.Tokenizer") as mock_og_tok,
         ):
-            model.load_model("fake/repo", backend="onnxruntime_optimized")
+            mock_og_tok.return_value.to_token_id.return_value = None
+            mock_og_tok.return_value.bos_token_id = None
+            ctx = model.load_model("fake/repo", backend=None)
 
         mock_dl.assert_called_once_with(
             repo_id="fake/repo",
-            allow_patterns=expected_patterns,
+            allow_patterns=plan.patterns,
         )
+        mock_og_model.assert_called_once_with(str(nested))
+        assert ctx.model_path == str(nested)
+        assert ctx.max_context_length == 4096

@@ -416,25 +416,26 @@ class TestCalculatePerplexityBaseline:
 
 
 class TestPositionIdsSupport:
-    @pytest.mark.parametrize(
-        ("ort_type", "expected_dtype"),
-        [("tensor(int64)", np.int64), ("tensor(int32)", np.int32)],
-    )
-    def test_score_optimized_passes_position_ids_when_required(
-        self,
-        ort_type: str,
-        expected_dtype: type[np.integer],
-    ) -> None:
-        del ort_type
+    @staticmethod
+    def _make_pos_context(
+        pos_dtype: np.dtype | None,
+    ) -> Mock:
         ctx = Mock(spec=ModelContext)
         ctx.tokenizer = Mock()
         ctx.tokenizer.encode.return_value = np.array([10, 20, 30], dtype=np.int32)
         ctx.ort_session = Mock()
         ctx.empty_past_key_values = {}
-        ctx.position_ids_dtype = np.dtype(expected_dtype)
+        ctx.position_ids_dtype = pos_dtype
         ctx.max_context_length = None
-        logits = np.zeros((1, 3, 40), dtype=np.float32)
-        ctx.ort_session.run.return_value = [logits]
+        return ctx
+
+    @pytest.mark.parametrize("expected_dtype", [np.int64, np.int32])
+    def test_score_optimized_passes_position_ids_when_required(
+        self,
+        expected_dtype: type[np.integer],
+    ) -> None:
+        ctx = self._make_pos_context(np.dtype(expected_dtype))
+        ctx.ort_session.run.return_value = [np.zeros((1, 3, 40), dtype=np.float32)]
 
         perplexity.score_onnxruntime_optimized(ctx, "abc")
 
@@ -447,13 +448,7 @@ class TestPositionIdsSupport:
         )
 
     def test_score_optimized_omits_position_ids_when_not_required(self) -> None:
-        ctx = Mock(spec=ModelContext)
-        ctx.tokenizer = Mock()
-        ctx.tokenizer.encode.return_value = np.array([10, 20, 30], dtype=np.int32)
-        ctx.ort_session = Mock()
-        ctx.empty_past_key_values = {}
-        ctx.position_ids_dtype = None
-        ctx.max_context_length = None
+        ctx = self._make_pos_context(None)
         ctx.ort_session.run.return_value = [np.zeros((1, 3, 40), dtype=np.float32)]
 
         perplexity.score_onnxruntime_optimized(ctx, "abc")
@@ -461,20 +456,12 @@ class TestPositionIdsSupport:
         run_inputs = ctx.ort_session.run.call_args.args[1]
         assert "position_ids" not in run_inputs
 
-    @pytest.mark.parametrize(
-        "expected_dtype",
-        [np.int64, np.int32],
-    )
+    @pytest.mark.parametrize("expected_dtype", [np.int64, np.int32])
     def test_score_baseline_passes_step_position_ids_when_required(
         self,
         expected_dtype: type[np.integer],
     ) -> None:
-        ctx = Mock(spec=ModelContext)
-        ctx.tokenizer = Mock()
-        ctx.tokenizer.encode.return_value = np.array([10, 20, 30], dtype=np.int32)
-        ctx.ort_session = Mock()
-        ctx.empty_past_key_values = {}
-        ctx.position_ids_dtype = np.dtype(expected_dtype)
+        ctx = self._make_pos_context(np.dtype(expected_dtype))
         out0 = Mock()
         out0.name = "logits"
         ctx.ort_session.get_outputs.return_value = [out0]
@@ -495,18 +482,37 @@ class TestPositionIdsSupport:
             np.array([[1]], dtype=expected_dtype),
         )
 
+    def test_score_baseline_omits_position_ids_when_not_required(self) -> None:
+        ctx = self._make_pos_context(None)
+        out0 = Mock()
+        out0.name = "logits"
+        ctx.ort_session.get_outputs.return_value = [out0]
+        logits = np.zeros((1, 1, 40), dtype=np.float32)
+        ctx.ort_session.run.side_effect = [[logits], [logits]]
+
+        perplexity.score_onnxruntime_baseline(ctx, "abc")
+
+        for call in ctx.ort_session.run.call_args_list:
+            assert "position_ids" not in call.args[1]
+
 
 class TestSlidingWindowScoring:
     @staticmethod
-    def _make_context(tokens: list[int], vocab_size: int = 8) -> tuple[Mock, list[int]]:
+    def _make_context(
+        tokens: list[int],
+        vocab_size: int = 8,
+        *,
+        pos_dtype: np.dtype | None = None,
+    ) -> tuple[Mock, list[int], list[np.ndarray | None]]:
         ctx = Mock(spec=ModelContext)
         ctx.tokenizer = Mock()
         ctx.tokenizer.encode.return_value = np.array(tokens, dtype=np.int32)
         ctx.ort_session = Mock()
         ctx.empty_past_key_values = {}
-        ctx.position_ids_dtype = None
+        ctx.position_ids_dtype = pos_dtype
         ctx.max_context_length = None
         seen_lengths: list[int] = []
+        seen_pos: list[np.ndarray | None] = []
 
         def fake_run(
             _outputs: object,
@@ -514,6 +520,7 @@ class TestSlidingWindowScoring:
         ) -> list[np.ndarray]:
             ids = inputs["input_ids"]
             seen_lengths.append(int(ids.shape[1]))
+            seen_pos.append(inputs.get("position_ids"))
             # Deterministic logits that depend on token value so shifting breaks parity.
             logits = np.zeros((1, ids.shape[1], vocab_size), dtype=np.float32)
             for pos in range(ids.shape[1]):
@@ -521,28 +528,37 @@ class TestSlidingWindowScoring:
             return [logits]
 
         ctx.ort_session.run.side_effect = fake_run
-        return ctx, seen_lengths
+        return ctx, seen_lengths, seen_pos
 
-    def test_matches_single_pass_when_within_max_length(self) -> None:
+    @pytest.mark.parametrize("max_length", [6, 10])
+    def test_matches_single_pass_at_or_within_max_length(
+        self,
+        max_length: int,
+    ) -> None:
         tokens = [1, 2, 3, 4, 5, 6]
-        ctx_full, calls_full = self._make_context(tokens)
-        ctx_win, calls_win = self._make_context(tokens)
+        ctx_full, calls_full, _ = self._make_context(tokens)
+        ctx_win, calls_win, _ = self._make_context(tokens)
 
         res_full = perplexity.score_onnxruntime_optimized(ctx_full, "x")
         res_win = perplexity.score_onnxruntime_optimized(
             ctx_win,
             "x",
-            max_length=10,
-            stride=5,
+            max_length=max_length,
+            stride=3,
         )
 
         assert res_win == res_full
         assert calls_full == [6]
         assert calls_win == [6]
 
-    def test_scores_every_token_once_with_overlapping_windows(self) -> None:
+    def test_scores_every_token_once_with_overlapping_windows_and_position_ids(
+        self,
+    ) -> None:
         tokens = [1, 2, 3, 4, 5, 6, 7]
-        ctx, seen_lengths = self._make_context(tokens)
+        ctx, seen_lengths, seen_pos = self._make_context(
+            tokens,
+            pos_dtype=np.dtype(np.int32),
+        )
         ctx.max_context_length = 4
 
         result = perplexity.score_onnxruntime_optimized(ctx, "x")
@@ -550,8 +566,14 @@ class TestSlidingWindowScoring:
         # Windows: [0:4] (scores targets 1,2,3), [2:6] (4,5), [4:7] (6)
         assert seen_lengths == [4, 4, 3]
         assert result.token_count == 7
-        # Manual exact mean NLL: logits[pos] puts 2.0 at input_ids[pos] % 8.
-        # Every target i in 1..6 is predicted by token i-1 in its window.
+        for pos_arr, expected_len in zip(seen_pos, [4, 4, 3], strict=True):
+            assert pos_arr is not None
+            assert pos_arr.dtype == np.int32
+            np.testing.assert_array_equal(
+                pos_arr,
+                np.arange(expected_len, dtype=np.int32)[None, :],
+            )
+
         nll_sum = 0.0
         for i in range(1, 7):
             row = np.zeros(8, dtype=np.float32)
@@ -564,9 +586,38 @@ class TestSlidingWindowScoring:
         assert result.mean_nll == pytest.approx(expected_mean, rel=1e-5)
         assert result.perplexity == pytest.approx(np.exp(expected_mean), rel=1e-5)
 
+    def test_custom_stride_windows(self) -> None:
+        tokens = [1, 2, 3, 4, 5, 6, 7]
+        ctx, seen_lengths, _ = self._make_context(tokens)
+
+        result = perplexity.score_onnxruntime_optimized(
+            ctx,
+            "x",
+            max_length=5,
+            stride=3,
+        )
+
+        # Windows: [0:5], [3:7]
+        assert seen_lengths == [5, 4]
+        assert result.token_count == 7
+
     def test_rejects_invalid_max_length_or_stride(self) -> None:
-        ctx, _ = self._make_context([1, 2, 3, 4])
+        ctx_short, _, _ = self._make_context([1])
         with pytest.raises(ValueError, match="max_length"):
-            perplexity.score_onnxruntime_optimized(ctx, "x", max_length=1)
+            perplexity.score_onnxruntime_optimized(ctx_short, "x", max_length=1)
         with pytest.raises(ValueError, match="stride"):
-            perplexity.score_onnxruntime_optimized(ctx, "x", max_length=3, stride=0)
+            perplexity.score_onnxruntime_optimized(ctx_short, "x", stride=0)
+        with pytest.raises(ValueError, match="stride"):
+            perplexity.score_onnxruntime_optimized(
+                ctx_short,
+                "x",
+                max_length=4,
+                stride=4,
+            )
+        with pytest.raises(ValueError, match="stride"):
+            perplexity.score_onnxruntime_optimized(
+                ctx_short,
+                "x",
+                max_length=4,
+                stride=5,
+            )

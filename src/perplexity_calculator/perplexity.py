@@ -212,11 +212,6 @@ def score_onnxruntime_optimized(
     Falls back to strided overlapping sliding windows when ``token_count``
     exceeds ``max_length`` (or ``context.max_context_length``).
     """
-    input_ids = _encode_input_ids(context, text, bos=bos)
-    token_count = len(input_ids)
-    if token_count < 2:
-        return PerplexityResult.too_short(token_count)
-
     effective_max_length = (
         max_length if max_length is not None else _get_max_context_length(context)
     )
@@ -224,14 +219,26 @@ def score_onnxruntime_optimized(
         msg = f"max_length must be >= 2, got {effective_max_length}."
         raise ValueError(msg)
 
+    if stride is not None and stride < 1:
+        msg = f"stride must be >= 1, got {stride}."
+        raise ValueError(msg)
+
     effective_stride: int | None = None
     if effective_max_length is not None:
         effective_stride = (
             stride if stride is not None else max(1, effective_max_length // 2)
         )
-        if effective_stride < 1:
-            msg = f"stride must be >= 1, got {effective_stride}."
+        if effective_stride >= effective_max_length:
+            msg = (
+                f"stride ({effective_stride}) must be < "
+                f"max_length ({effective_max_length}) to avoid skipping tokens."
+            )
             raise ValueError(msg)
+
+    input_ids = _encode_input_ids(context, text, bos=bos)
+    token_count = len(input_ids)
+    if token_count < 2:
+        return PerplexityResult.too_short(token_count)
 
     session = context.ort_session
     pos_dtype = _get_position_ids_dtype(context)
@@ -266,12 +273,12 @@ def score_onnxruntime_optimized(
         end = min(begin + effective_max_length, token_count)
         logits = run_window(input_ids_int64[begin:end])
 
-        trg_start = max(prev_end, begin + 1)
-        if trg_start < end:
-            s_idx = trg_start - begin - 1
-            e_idx = end - begin - 1
-            targets = input_ids_int64[trg_start:end]
-            nll_sum += _compute_nll_sum(logits[s_idx:e_idx, :], targets)
+        target_start = max(prev_end, begin + 1)
+        if target_start < end:
+            logit_start = target_start - begin - 1
+            logit_end = end - begin - 1
+            targets = input_ids_int64[target_start:end]
+            nll_sum += _compute_nll_sum(logits[logit_start:logit_end, :], targets)
             scored += len(targets)
         prev_end = end
         if end == token_count:
