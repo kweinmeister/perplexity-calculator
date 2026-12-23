@@ -16,18 +16,17 @@ def test_data() -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("method_name", "calc_fn"),
-    list(perplexity.METHODS.items()),
+    "calc_fn",
+    list(perplexity.METHODS.values()),
+    ids=list(perplexity.METHODS.keys()),
 )
 def test_benchmark_perplexity(
     benchmark: Any,
     loaded_model: tuple[model.ModelContext, str],
     test_data: list[str],
-    method_name: str,
     calc_fn: Callable[[model.ModelContext, str], float],
 ) -> None:
     """Benchmark the perplexity calculation on a batch of test examples."""
-    _ = method_name
     context, _ = loaded_model
 
     def run_batch() -> None:

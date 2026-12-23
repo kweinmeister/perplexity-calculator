@@ -49,27 +49,30 @@ class TokenizerAdapter:
         return np.array(encoded.ids, dtype=np.int32)
 
 
-def _read_genai_onnx_filename(
-    model_dir: str,
-    default: str = DEFAULT_ONNX_FILENAME,
-) -> str:
+def _read_genai_onnx_filename(model_dir: str) -> str:
     """Read decoder.filename from genai_config.json if present."""
     config_path = os.path.join(model_dir, "genai_config.json")
     if not os.path.exists(config_path):
-        return default
+        return DEFAULT_ONNX_FILENAME
     try:
         with open(config_path) as f:
             data = json.load(f)
         if not isinstance(data, dict):
-            return default
-        filename = data.get("model", {}).get("decoder", {}).get("filename")
-        return str(filename) if filename else default
+            return DEFAULT_ONNX_FILENAME
+        model_cfg = data.get("model")
+        if not isinstance(model_cfg, dict):
+            return DEFAULT_ONNX_FILENAME
+        decoder_cfg = model_cfg.get("decoder")
+        if not isinstance(decoder_cfg, dict):
+            return DEFAULT_ONNX_FILENAME
+        filename = decoder_cfg.get("filename")
+        return str(filename) if filename else DEFAULT_ONNX_FILENAME
     except json.JSONDecodeError as e:
         logger.warning("Failed to parse genai_config.json: %s", e)
-        return default
+        return DEFAULT_ONNX_FILENAME
     except OSError:
         logger.exception("Unexpected error reading genai_config.json")
-        return default
+        return DEFAULT_ONNX_FILENAME
 
 
 def _build_genai_config(config: dict) -> dict | None:

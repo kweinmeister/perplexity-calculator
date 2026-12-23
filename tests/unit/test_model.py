@@ -1,4 +1,5 @@
 import json
+import tempfile
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock, patch
@@ -71,6 +72,47 @@ class TestModelContext:
 
         mock_session.assert_called_once_with(str(onnx_path))
 
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            None,
+            [],
+            {"model": None},
+            {"model": "invalid"},
+            {"model": {"decoder": None}},
+            {"model": {"decoder": []}},
+        ],
+    )
+    def test_ort_session_handles_null_or_non_dict_genai_config(
+        self,
+        tmp_path: Path,
+        payload: Any,
+    ) -> None:
+        (tmp_path / "genai_config.json").write_text(json.dumps(payload))
+        onnx_path = tmp_path / "model.onnx"
+        onnx_path.write_bytes(b"onnx")
+
+        ctx = model.ModelContext(model_path=str(tmp_path), tokenizer=Mock())
+        with patch("onnxruntime.InferenceSession") as mock_session:
+            _ = ctx.ort_session
+
+        mock_session.assert_called_once_with(str(onnx_path))
+
+    def test_context_manager_and_idempotent_close(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory(prefix="ppl-test-")
+        staged = Path(temp_dir.name)
+        assert staged.exists()
+
+        with model.ModelContext(
+            model_path=str(staged),
+            tokenizer=Mock(),
+            _temp_dir=temp_dir,
+        ) as ctx:
+            assert staged.exists()
+
+        assert not staged.exists()
+        ctx.close()  # idempotent
+
     def test_empty_past_key_values_maps_symbolic_shapes_and_dtypes(self) -> None:
         def _meta(name: str, shape: list[int | str], tensor_type: str) -> Mock:
             meta = Mock()
@@ -100,9 +142,8 @@ class TestModelContext:
         ]
 
         ctx = model.ModelContext(model_path="/fake", tokenizer=Mock())
-        ctx._ort_session = fake_session
-
-        kv = ctx.empty_past_key_values
+        with patch("onnxruntime.InferenceSession", return_value=fake_session):
+            kv = ctx.empty_past_key_values
         assert "input_ids" not in kv
         assert kv["past_key_values.0.key"].shape == (1, 3, 0, 64)
         assert kv["past_key_values.0.key"].dtype == np.float32
@@ -145,9 +186,14 @@ class TestLoadModelFallbackTokenizer:
             np.array([1, 2, 3], dtype=np.int32),
         )
 
+    @pytest.mark.parametrize(
+        "backend",
+        ["onnxruntime_optimized", "onnxruntime_baseline"],
+    )
     def test_non_genai_backend_skips_og_model_and_staging(
         self,
         tmp_path: Path,
+        backend: str,
     ) -> None:
         onnx_dir = _write_minimal_hf_repo(tmp_path)
 
@@ -156,11 +202,31 @@ class TestLoadModelFallbackTokenizer:
             patch("onnxruntime_genai.Model") as mock_og_model,
             patch("tokenizers.Tokenizer.from_file", return_value=Mock()),
         ):
-            ctx = model.load_model("fake/smollm", backend="onnxruntime_optimized")
+            ctx = model.load_model("fake/smollm", backend=backend)
 
         mock_og_model.assert_not_called()
         assert ctx.og_model is None
         assert ctx.model_path == str(onnx_dir)
+
+    def test_genai_backend_explicitly_loads_og_model(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        onnx_dir = _write_minimal_hf_repo(tmp_path)
+        (onnx_dir / "genai_config.json").write_text("{}")
+        fake_og_model = Mock()
+        fake_og_tok = Mock()
+
+        with (
+            patch("model.snapshot_download", return_value=str(tmp_path)),
+            patch("onnxruntime_genai.Model", return_value=fake_og_model) as mock_model,
+            patch("onnxruntime_genai.Tokenizer", return_value=fake_og_tok),
+        ):
+            ctx = model.load_model("fake/genai", backend="onnxruntime_genai")
+
+        mock_model.assert_called_once_with(str(onnx_dir))
+        assert ctx.og_model is fake_og_model
+        assert ctx.tokenizer is fake_og_tok
 
     def test_raises_runtime_error_when_no_tokenizer_available(
         self,
