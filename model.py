@@ -12,6 +12,8 @@ import numpy as np
 from huggingface_hub import snapshot_download
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import onnxruntime as ort
     import onnxruntime_genai as og
     from tokenizers import CompiledTokenizer
@@ -41,38 +43,132 @@ class TokenizerProtocol(Protocol):
 class TokenizerAdapter:
     """Adapter wrapping a tokenizers.CompiledTokenizer to match og.Tokenizer."""
 
-    def __init__(self, raw: CompiledTokenizer) -> None:
+    def __init__(
+        self,
+        raw: CompiledTokenizer,
+        bos_token_id: int | None = None,
+    ) -> None:
         self.raw = raw
+        self.bos_token_id = bos_token_id
 
     def encode(self, text: str) -> np.ndarray:
         encoded = self.raw.encode(text)
         return np.array(encoded.ids, dtype=np.int32)
 
 
+def _as_valid_token_id(value: object) -> int | None:
+    """Return value as a non-negative integer token ID, excluding booleans."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _read_json_dict(path: str) -> dict | None:
+    """Read a JSON object from path, returning None if absent or invalid."""
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except json.JSONDecodeError as e:
+        logger.warning("Failed to parse %s: %s", os.path.basename(path), e)
+        return None
+    except OSError as e:
+        logger.warning("Failed to read %s: %s", path, e)
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _first_json_dict(
+    search_dirs: tuple[str, ...],
+    filename: str,
+) -> dict | None:
+    """Return the first valid JSON object found for filename across search_dirs."""
+    for base in search_dirs:
+        data = _read_json_dict(os.path.join(base, filename))
+        if data is not None:
+            return data
+    return None
+
+
+def _resolve_bos_token_id(
+    repo_root: str,
+    model_path: str,
+    *,
+    include_genai_config: bool = True,
+    token_to_id: Callable[[str], int | None] | None = None,
+) -> int | None:
+    """Resolve the model's BOS token ID from tokenizer/model config files."""
+    search_dirs = (model_path,) if model_path == repo_root else (model_path, repo_root)
+
+    tok_cfg = _first_json_dict(search_dirs, "tokenizer_config.json")
+    if tok_cfg is not None:
+        bos_id = _as_valid_token_id(tok_cfg.get("bos_token_id"))
+        if bos_id is not None:
+            return bos_id
+        if "bos_token" in tok_cfg:
+            bos_token = tok_cfg["bos_token"]
+            if bos_token is None:
+                # Explicit null means the tokenizer intentionally has no BOS token.
+                return None
+            if isinstance(bos_token, dict):
+                bos_token = bos_token.get("content")
+            if isinstance(bos_token, str) and bos_token and token_to_id is not None:
+                try:
+                    bos_id = _as_valid_token_id(token_to_id(bos_token))
+                except (RuntimeError, ValueError, TypeError):
+                    return None
+                if bos_id is not None:
+                    return bos_id
+
+    hf_cfg = _first_json_dict(search_dirs, "config.json")
+    if hf_cfg is not None:
+        bos_id = _as_valid_token_id(hf_cfg.get("bos_token_id"))
+        if bos_id is not None:
+            return bos_id
+
+    if include_genai_config:
+        genai_cfg = _first_json_dict(search_dirs, "genai_config.json")
+        if genai_cfg is not None:
+            model_cfg = genai_cfg.get("model")
+            if isinstance(model_cfg, dict):
+                return _as_valid_token_id(model_cfg.get("bos_token_id"))
+
+    return None
+
+
+def _resolve_genai_bos_token_id(
+    repo_root: str,
+    orig_model_path: str,
+    og_tokenizer: og.Tokenizer,
+    *,
+    has_repo_genai_config: bool,
+) -> int | None:
+    """Resolve BOS for an ONNX GenAI tokenizer without trusting synthesized 0."""
+    bos_token_id = _resolve_bos_token_id(
+        repo_root,
+        orig_model_path,
+        include_genai_config=has_repo_genai_config,
+        token_to_id=og_tokenizer.to_token_id,
+    )
+    if bos_token_id is None and has_repo_genai_config:
+        return _as_valid_token_id(og_tokenizer.bos_token_id)
+    return bos_token_id
+
+
 def _read_genai_onnx_filename(model_dir: str) -> str:
     """Read decoder.filename from genai_config.json if present."""
-    config_path = os.path.join(model_dir, "genai_config.json")
-    if not os.path.exists(config_path):
+    data = _read_json_dict(os.path.join(model_dir, "genai_config.json"))
+    if data is None:
         return DEFAULT_ONNX_FILENAME
-    try:
-        with open(config_path) as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return DEFAULT_ONNX_FILENAME
-        model_cfg = data.get("model")
-        if not isinstance(model_cfg, dict):
-            return DEFAULT_ONNX_FILENAME
-        decoder_cfg = model_cfg.get("decoder")
-        if not isinstance(decoder_cfg, dict):
-            return DEFAULT_ONNX_FILENAME
-        filename = decoder_cfg.get("filename")
-        return str(filename) if filename else DEFAULT_ONNX_FILENAME
-    except json.JSONDecodeError as e:
-        logger.warning("Failed to parse genai_config.json: %s", e)
+    model_cfg = data.get("model")
+    if not isinstance(model_cfg, dict):
         return DEFAULT_ONNX_FILENAME
-    except OSError:
-        logger.exception("Unexpected error reading genai_config.json")
+    decoder_cfg = model_cfg.get("decoder")
+    if not isinstance(decoder_cfg, dict):
         return DEFAULT_ONNX_FILENAME
+    filename = decoder_cfg.get("filename")
+    return str(filename) if filename else DEFAULT_ONNX_FILENAME
 
 
 def _build_genai_config(config: dict) -> dict | None:
@@ -366,7 +462,12 @@ def _load_fallback_tokenizer(
 
         logger.info("Falling back to 'tokenizers' library using %s", tokenizer_json)
         raw_tokenizer = Tokenizer.from_file(tokenizer_json).compile()
-        return TokenizerAdapter(raw_tokenizer)
+        bos_token_id = _resolve_bos_token_id(
+            repo_root,
+            model_path,
+            token_to_id=raw_tokenizer.token_to_id,
+        )
+        return TokenizerAdapter(raw_tokenizer, bos_token_id=bos_token_id)
     except ImportError:
         logger.exception("'tokenizers' library not installed and og.Model failed.")
         return None
@@ -380,6 +481,7 @@ class ModelContext:
     model_path: str
     tokenizer: TokenizerProtocol
     og_model: og.Model | None = None
+    bos_token_id: int | None = None
     _temp_dir: tempfile.TemporaryDirectory[str] | None = field(
         default=None,
         repr=False,
@@ -484,10 +586,15 @@ def load_model(
     repo_root = snapshot_download(repo_id=model_id)
     logger.info("Model artifacts available at: %s", repo_root)
     model_path = _resolve_model_dir(repo_root)
+    orig_model_path = model_path
+    has_repo_genai_config = os.path.isfile(
+        os.path.join(orig_model_path, "genai_config.json"),
+    )
 
     should_load_genai = backend is None or backend == "onnxruntime_genai"
     genai_model = None
     tokenizer: TokenizerProtocol | None = None
+    bos_token_id: int | None = None
     temp_dir: tempfile.TemporaryDirectory[str] | None = None
 
     if should_load_genai:
@@ -499,13 +606,22 @@ def load_model(
         import onnxruntime_genai as og
 
         try:
-            tokenizer = og.Tokenizer(genai_model)
+            og_tokenizer = og.Tokenizer(genai_model)
         except BaseException:
             if temp_dir is not None:
                 temp_dir.cleanup()
             raise
+        tokenizer = og_tokenizer
+        bos_token_id = _resolve_genai_bos_token_id(
+            repo_root,
+            orig_model_path,
+            og_tokenizer,
+            has_repo_genai_config=has_repo_genai_config,
+        )
     else:
         tokenizer = _load_fallback_tokenizer(repo_root, model_path)
+        if isinstance(tokenizer, TokenizerAdapter):
+            bos_token_id = tokenizer.bos_token_id
 
     if tokenizer is None:
         if temp_dir is not None:
@@ -514,4 +630,10 @@ def load_model(
         raise RuntimeError(msg)
 
     logger.info("Model and Tokenizer loaded successfully.")
-    return ModelContext(model_path, tokenizer, genai_model, _temp_dir=temp_dir)
+    return ModelContext(
+        model_path,
+        tokenizer,
+        genai_model,
+        bos_token_id=bos_token_id,
+        _temp_dir=temp_dir,
+    )

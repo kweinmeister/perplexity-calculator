@@ -4,9 +4,8 @@ from typing import TYPE_CHECKING
 import yaml
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from model import ModelContext
+    from perplexity import PerplexityResult, Scorer
 
 DEFAULT_TEST_DATA_PATH = Path(__file__).parent / "test_data.yaml"
 
@@ -25,7 +24,7 @@ def get_test_texts(data: list[dict]) -> list[str]:
 def run_batch_perplexity(
     context: "ModelContext",
     texts: list[str],
-    calc_fn: "Callable[[ModelContext, str], float]",
-) -> list[float]:
-    """Run perplexity calculation for a batch of texts."""
-    return [calc_fn(context, text) for text in texts]
+    score_fn: "Scorer",
+) -> list["PerplexityResult"]:
+    """Run perplexity scoring for a batch of texts."""
+    return [score_fn(context, text) for text in texts]
