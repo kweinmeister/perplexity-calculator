@@ -5,8 +5,9 @@ A Python tool to calculate the perplexity of text using ONNX-based Language Mode
 ## Project Structure
 
 - `main.py`: Entry point for the CLI.
-- `perplexity.py`: Core logic for perplexity calculation methods.
-- `model.py`: Model loading and context management.
+- `perplexity.py`: Core logic for perplexity calculation methods and backend registry.
+- `model.py`: Model loading, staging, tokenizer adaptation, and context management.
+- `data_utils.py`: Test/benchmark YAML loading and batch execution helpers.
 - `benchmark_*.py`: Scripts for performance profiling.
 
 ## Features

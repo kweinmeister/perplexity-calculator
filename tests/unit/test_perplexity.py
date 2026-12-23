@@ -8,6 +8,15 @@ import perplexity
 from model import ModelContext
 
 
+class TestMethodsRegistry:
+    def test_exposes_all_backends(self) -> None:
+        assert perplexity.METHODS == {
+            "onnxruntime_optimized": perplexity.calculate_perplexity_onnxruntime_optimized,
+            "onnxruntime_genai": perplexity.calculate_perplexity_onnxruntime_genai,
+            "onnxruntime_baseline": perplexity.calculate_perplexity_onnxruntime_baseline,
+        }
+
+
 class TestProcessLogitsChunk:
     def test_basic_calculation(self) -> None:
         logits1 = np.array([0.0, 10.0, 0.0], dtype=np.float32)  # predicts index 1
@@ -43,7 +52,7 @@ class TestProcessLogitsChunk:
         assert nll_sum == pytest.approx(np.log(vocab_size), rel=1e-4)
 
     def test_does_not_mutate_global_sys_modules(self) -> None:
-        assert not isinstance(sys.modules["onnxruntime_genai"], MagicMock)
+        assert not isinstance(sys.modules.get("onnxruntime_genai"), MagicMock)
 
 
 class TestCalculatePerplexityGenAI:
@@ -65,8 +74,8 @@ class TestCalculatePerplexityGenAI:
         with pytest.raises(ValueError, match="ONNX GenAI model"):
             perplexity.calculate_perplexity_onnxruntime_genai(mock_context, "hello")
 
-    @patch("perplexity.og.GeneratorParams")
-    @patch("perplexity.og.Generator")
+    @patch("onnxruntime_genai.GeneratorParams")
+    @patch("onnxruntime_genai.Generator")
     def test_calculation_flow(
         self,
         mock_generator_cls: Mock,
@@ -109,8 +118,8 @@ class TestCalculatePerplexityOptimized:
         context.empty_past_key_values = {}
         return context
 
-    def test_calculation_flow(self, mock_context: Mock) -> None:
-        input_ids = np.array([10, 20, 30], dtype=np.int64)
+    def test_calculation_flow_and_session_inputs(self, mock_context: Mock) -> None:
+        input_ids = np.array([10, 20, 30], dtype=np.int32)
         mock_context.tokenizer.encode.return_value = input_ids
 
         vocab_size = 50
@@ -127,6 +136,18 @@ class TestCalculatePerplexityOptimized:
 
         expected_nll = float(np.log(1.0 + (vocab_size - 1) * np.exp(-10.0)))
         assert score == pytest.approx(np.exp(expected_nll), rel=1e-5)
+
+        run_inputs = mock_context.ort_session.run.call_args.args[1]
+        np.testing.assert_array_equal(
+            run_inputs["input_ids"],
+            np.array([[10, 20, 30]], dtype=np.int64),
+        )
+        assert run_inputs["input_ids"].dtype == np.int64
+        np.testing.assert_array_equal(
+            run_inputs["attention_mask"],
+            np.ones((1, 3), dtype=np.int64),
+        )
+        assert run_inputs["attention_mask"].dtype == np.int64
 
     def test_single_prediction_float16_does_not_overflow(
         self,
