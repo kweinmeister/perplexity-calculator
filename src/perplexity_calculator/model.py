@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import posixpath
 import shutil
 import tempfile
 from dataclasses import dataclass, field
@@ -56,11 +57,44 @@ class TokenizerAdapter:
         return np.array(encoded.ids, dtype=np.int32)
 
 
-def _as_valid_token_id(value: object) -> int | None:
-    """Return value as a non-negative integer token ID, excluding booleans."""
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+def _as_min_int(value: object, minimum: int) -> int | None:
+    """Return value as an integer >= minimum, excluding booleans."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= minimum:
         return value
     return None
+
+
+def _as_valid_token_id(value: object) -> int | None:
+    """Return value as a non-negative integer token ID, excluding booleans."""
+    return _as_min_int(value, 0)
+
+
+def _should_load_genai(backend: str | None) -> bool:
+    """Return True when the backend may use an ONNX Runtime GenAI model."""
+    return backend is None or backend == "onnxruntime_genai"
+
+
+def _extract_genai_decoder_filename(data: dict) -> str | None:
+    """Extract model.decoder.filename from a parsed genai_config.json dict."""
+    model_cfg = data.get("model")
+    if not isinstance(model_cfg, dict):
+        return None
+    decoder_cfg = model_cfg.get("decoder")
+    if not isinstance(decoder_cfg, dict):
+        return None
+    filename = decoder_cfg.get("filename")
+    return str(filename) if filename else None
+
+
+def _matches_onnx_or_shard(entry: str, base_name: str) -> bool:
+    """Return True if entry is the target ONNX file or one of its shards."""
+    return entry == base_name or entry.startswith((f"{base_name}_", f"{base_name}."))
+
+
+@dataclass(frozen=True)
+class _DownloadPlan:
+    patterns: list[str]
+    model_subdir: str | None = None
 
 
 def _read_json_dict(path: str) -> dict | None:
@@ -156,19 +190,144 @@ def _resolve_genai_bos_token_id(
     return bos_token_id
 
 
+def _resolve_max_context_length(repo_root: str, model_path: str) -> int | None:
+    """Resolve max context length from config.json or genai_config.json."""
+    search_dirs = (model_path,) if model_path == repo_root else (model_path, repo_root)
+    hf_cfg = _first_json_dict(search_dirs, "config.json")
+    if hf_cfg is not None:
+        max_pos = _as_min_int(hf_cfg.get("max_position_embeddings"), 2)
+        if max_pos is not None:
+            return max_pos
+
+    genai_cfg = _first_json_dict(search_dirs, "genai_config.json")
+    if genai_cfg is not None:
+        model_cfg = genai_cfg.get("model")
+        if isinstance(model_cfg, dict):
+            return _as_min_int(model_cfg.get("context_length"), 2)
+    return None
+
+
+def _select_genai_target(
+    model_id: str,
+    repo_files: list[str],
+    file_set: set[str],
+) -> tuple[str, str] | None:
+    """Find a genai_config.json whose decoder.filename actually exists in the repo.
+
+    Lets metadata download errors propagate so callers fall back to a full
+    snapshot download instead of selecting a potentially wrong ONNX file.
+    """
+    from huggingface_hub import hf_hub_download
+
+    candidates = [f for f in repo_files if posixpath.basename(f) == "genai_config.json"]
+    if not candidates:
+        return None
+
+    def rank(path: str) -> tuple[int, str]:
+        if path == "onnx/genai_config.json":
+            return (0, path)
+        if path == "genai_config.json":
+            return (1, path)
+        if "cpu" in path.lower():
+            return (2, path)
+        return (3, path)
+
+    for cfg_path in sorted(candidates, key=rank):
+        local_cfg = hf_hub_download(repo_id=model_id, filename=cfg_path)
+        data = _read_json_dict(local_cfg)
+        if data is None:
+            continue
+        filename = _extract_genai_decoder_filename(data)
+        if filename is None:
+            continue
+        cfg_dir = posixpath.dirname(cfg_path)
+        resolved = posixpath.normpath(posixpath.join(cfg_dir, filename))
+        if resolved in file_set:
+            return cfg_path, resolved
+    return None
+
+
+def _discover_download_plan(
+    model_id: str,
+    *,
+    backend: str | None = None,
+) -> _DownloadPlan | None:
+    """Discover minimal HF allow_patterns and preferred model subdirectory.
+
+    Returns None on metadata errors so callers fall back to full download.
+    """
+    from huggingface_hub import HfApi
+
+    try:
+        repo_files = list(HfApi().list_repo_files(repo_id=model_id))
+    except Exception as e:
+        logger.warning(
+            "Could not list files for %s (%s); falling back to full download.",
+            model_id,
+            e,
+        )
+        return None
+
+    file_set = set(repo_files)
+    chosen_genai_cfg: str | None = None
+    target_onnx: str | None = None
+
+    if _should_load_genai(backend):
+        try:
+            genai_match = _select_genai_target(model_id, repo_files, file_set)
+        except Exception as e:
+            logger.warning(
+                "Could not inspect genai_config.json for %s (%s); "
+                "falling back to full download.",
+                model_id,
+                e,
+            )
+            return None
+        if genai_match is not None:
+            chosen_genai_cfg, target_onnx = genai_match
+
+    if target_onnx is None:
+        if "onnx/model.onnx" in file_set:
+            target_onnx = "onnx/model.onnx"
+        elif "model.onnx" in file_set:
+            target_onnx = "model.onnx"
+        else:
+            onnx_files = sorted(f for f in repo_files if f.endswith(".onnx"))
+            target_onnx = onnx_files[0] if onnx_files else None
+
+    if target_onnx is None:
+        return None
+
+    patterns: set[str] = set()
+    target_dir, target_base = posixpath.split(target_onnx)
+    # Exclude genai_config.json unless explicitly validated above so stale or
+    # conflicting configs do not break ORT session lookup.
+    allowed_cfg_names = set(_STAGED_MODEL_FILES) - {"genai_config.json"}
+    cfg_dirs = {"", target_dir}
+    model_subdir: str | None = target_dir or None
+    if chosen_genai_cfg is not None:
+        patterns.add(chosen_genai_cfg)
+        genai_dir = posixpath.dirname(chosen_genai_cfg)
+        cfg_dirs.add(genai_dir)
+        model_subdir = genai_dir or None
+
+    for f in repo_files:
+        f_dir, f_name = posixpath.split(f)
+        is_cfg = f_dir in cfg_dirs and f_name in allowed_cfg_names
+        is_target = f_dir == target_dir and _matches_onnx_or_shard(f_name, target_base)
+        if is_cfg or is_target:
+            patterns.add(f)
+
+    return _DownloadPlan(patterns=sorted(patterns), model_subdir=model_subdir)
+
+
 def _read_genai_onnx_filename(model_dir: str) -> str:
     """Read decoder.filename from genai_config.json if present."""
     data = _read_json_dict(os.path.join(model_dir, "genai_config.json"))
     if data is None:
         return DEFAULT_ONNX_FILENAME
-    model_cfg = data.get("model")
-    if not isinstance(model_cfg, dict):
-        return DEFAULT_ONNX_FILENAME
-    decoder_cfg = model_cfg.get("decoder")
-    if not isinstance(decoder_cfg, dict):
-        return DEFAULT_ONNX_FILENAME
-    filename = decoder_cfg.get("filename")
-    return str(filename) if filename else DEFAULT_ONNX_FILENAME
+    filename = _extract_genai_decoder_filename(data)
+    return filename if filename is not None else DEFAULT_ONNX_FILENAME
 
 
 def _build_genai_config(config: dict) -> dict | None:
@@ -324,7 +483,6 @@ def _stage_genai_model_dir(
 
     rel_dir, base_name = os.path.split(filename)
     onnx_src_dir = os.path.join(model_dir, rel_dir)
-    shard_prefixes = (f"{base_name}_", f"{base_name}.")
 
     temp_dir = tempfile.TemporaryDirectory(prefix="ppl-genai-")
     try:
@@ -341,7 +499,7 @@ def _stage_genai_model_dir(
         onnx_dst_dir = os.path.join(temp_dir.name, rel_dir)
         os.makedirs(onnx_dst_dir, exist_ok=True)
         for entry in os.listdir(onnx_src_dir):
-            if entry == base_name or entry.startswith(shard_prefixes):
+            if _matches_onnx_or_shard(entry, base_name):
                 _stage_file(
                     os.path.join(onnx_src_dir, entry),
                     os.path.join(onnx_dst_dir, entry),
@@ -377,8 +535,17 @@ def _synthesize_genai_config(repo_root: str) -> dict | None:
     return _build_genai_config(hf_config)
 
 
-def _resolve_model_dir(repo_root: str) -> str:
+def _resolve_model_dir(
+    repo_root: str,
+    *,
+    preferred_subdir: str | None = None,
+) -> str:
     """Select the subdirectory containing genai_config.json or ONNX artifacts."""
+    if preferred_subdir:
+        preferred = os.path.join(repo_root, *preferred_subdir.split("/"))
+        if os.path.isdir(preferred):
+            logger.info("Using discovered model directory: %s", preferred)
+            return preferred
     onnx_subdir = os.path.join(repo_root, "onnx")
     if os.path.exists(os.path.join(onnx_subdir, "genai_config.json")):
         logger.info(
@@ -482,6 +649,7 @@ class ModelContext:
     tokenizer: TokenizerProtocol
     og_model: og.Model | None = None
     bos_token_id: int | None = None
+    max_context_length: int | None = None
     _temp_dir: tempfile.TemporaryDirectory[str] | None = field(
         default=None,
         repr=False,
@@ -491,6 +659,8 @@ class ModelContext:
         default=None,
         init=False,
     )
+    _position_ids_dtype: np.dtype | None = field(default=None, init=False)
+    _position_ids_checked: bool = field(default=False, init=False)
 
     def close(self) -> None:
         """Release any temporary staging directory held by this context."""
@@ -510,11 +680,21 @@ class ModelContext:
             import onnxruntime as ort
 
             onnx_filename = _read_genai_onnx_filename(self.model_path)
-            onnx_file = os.path.join(self.model_path, onnx_filename)
-            if not os.path.exists(onnx_file):
-                onnx_file_subdir = os.path.join(self.model_path, "onnx", onnx_filename)
-                if os.path.exists(onnx_file_subdir):
-                    onnx_file = onnx_file_subdir
+            candidates = [
+                os.path.join(self.model_path, onnx_filename),
+                os.path.join(self.model_path, "onnx", onnx_filename),
+            ]
+            if onnx_filename != DEFAULT_ONNX_FILENAME:
+                candidates.extend(
+                    [
+                        os.path.join(self.model_path, DEFAULT_ONNX_FILENAME),
+                        os.path.join(self.model_path, "onnx", DEFAULT_ONNX_FILENAME),
+                    ],
+                )
+            onnx_file = next(
+                (path for path in candidates if os.path.exists(path)),
+                candidates[0],
+            )
 
             logger.info("Initializing ONNX Runtime session from %s", onnx_file)
             self._ort_session = ort.InferenceSession(onnx_file)
@@ -559,6 +739,24 @@ class ModelContext:
                     )
         return self._empty_past_key_values
 
+    @property
+    def position_ids_dtype(self) -> np.dtype | None:
+        """Return the required position_ids dtype if declared by the ORT graph."""
+        if not self._position_ids_checked:
+            self._position_ids_dtype = None
+            for input_meta in self.ort_session.get_inputs():
+                name = getattr(input_meta, "name", None)
+                if name == "position_ids":
+                    ort_type = str(getattr(input_meta, "type", ""))
+                    self._position_ids_dtype = (
+                        np.dtype(np.int32)
+                        if "int32" in ort_type
+                        else np.dtype(np.int64)
+                    )
+                    break
+            self._position_ids_checked = True
+        return self._position_ids_dtype
+
 
 def load_model(
     model_id: str = DEFAULT_MODEL_ID,
@@ -583,15 +781,26 @@ def load_model(
     """
     logger.info("Loading model from %s...", model_id)
 
-    repo_root = snapshot_download(repo_id=model_id)
+    plan = _discover_download_plan(model_id, backend=backend)
+    if plan is not None:
+        repo_root = snapshot_download(
+            repo_id=model_id,
+            allow_patterns=plan.patterns,
+        )
+    else:
+        repo_root = snapshot_download(repo_id=model_id)
     logger.info("Model artifacts available at: %s", repo_root)
-    model_path = _resolve_model_dir(repo_root)
+    model_path = _resolve_model_dir(
+        repo_root,
+        preferred_subdir=plan.model_subdir if plan is not None else None,
+    )
     orig_model_path = model_path
     has_repo_genai_config = os.path.isfile(
         os.path.join(orig_model_path, "genai_config.json"),
     )
+    max_context_length = _resolve_max_context_length(repo_root, orig_model_path)
 
-    should_load_genai = backend is None or backend == "onnxruntime_genai"
+    should_load_genai = _should_load_genai(backend)
     genai_model = None
     tokenizer: TokenizerProtocol | None = None
     bos_token_id: int | None = None
@@ -635,5 +844,6 @@ def load_model(
         tokenizer,
         genai_model,
         bos_token_id=bos_token_id,
+        max_context_length=max_context_length,
         _temp_dir=temp_dir,
     )

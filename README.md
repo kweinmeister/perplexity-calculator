@@ -101,11 +101,11 @@ Defaults: `--model` is [`onnx-community/SmolLM2-135M-ONNX`](https://huggingface.
 
 | Method | Description |
 | :--- | :--- |
-| `onnxruntime_optimized` | Default. Single-pass forward inference with ONNX Runtime; fastest option for scoring. |
+| `onnxruntime_optimized` | Default. Single-pass forward inference with ONNX Runtime (falling back to overlapping sliding windows above the model's max context length); fastest option for scoring. |
 | `onnxruntime_genai` | Sequential scoring via the `onnxruntime-genai` `Generator` API. |
 | `onnxruntime_baseline` | Sequential ONNX Runtime inference with manual KV caching (reference backend). |
 
-All backends compute negative log-likelihood in chunked `float64` to avoid overflow on `float16` or large-vocabulary models, then return `exp(mean_nll)`.
+All backends compute negative log-likelihood in chunks using `float32` `exp` with `float64` reduction and accumulation to avoid overflow on `float16` or large-vocabulary models while reducing memory and latency, then return `exp(mean_nll)`.
 
 The two plain ONNX Runtime backends skip GenAI initialization and load the tokenizer directly with `tokenizers`. When using `onnxruntime_genai`, if the Hugging Face repo does not ship a `genai_config.json` (or external weight files need to sit beside it), the tool synthesizes one from `config.json` in a temporary directory and cleans it up on exit.
 
