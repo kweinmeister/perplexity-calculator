@@ -519,7 +519,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.5.2" },
     { name = "onnxruntime-genai", specifier = ">=0.15.2" },
     { name = "pyyaml", specifier = ">=6.0.3" },
-    { name = "tokenizers", specifier = ">=0.23.1" },
+    { name = "tokenizers", specifier = ">=1.0.0" },
 ]
 
 [package.metadata.requires-dev]

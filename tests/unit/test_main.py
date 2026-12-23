@@ -202,9 +202,11 @@ class TestLoadModelFallbackTokenizer:
         root_tokenizer.write_text("{}")
 
         fake_raw_tokenizer = Mock()
+        fake_compiled_tokenizer = Mock()
         fake_encoded = Mock()
         fake_encoded.ids = [1, 2, 3]
-        fake_raw_tokenizer.encode.return_value = fake_encoded
+        fake_compiled_tokenizer.encode.return_value = fake_encoded
+        fake_raw_tokenizer.compile.return_value = fake_compiled_tokenizer
 
         with (
             patch("main.snapshot_download", return_value=str(tmp_path)),
@@ -216,6 +218,7 @@ class TestLoadModelFallbackTokenizer:
             ctx = main.load_model("fake/model")
 
         mock_from_file.assert_called_once_with(str(root_tokenizer))
+        fake_raw_tokenizer.compile.assert_called_once_with()
         assert ctx.og_model is None
         assert ctx.model_path == str(onnx_dir)
         np.testing.assert_array_equal(
