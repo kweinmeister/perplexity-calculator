@@ -23,6 +23,14 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MODEL_ID = "onnx-community/SmolLM2-135M-ONNX"
 DEFAULT_ONNX_FILENAME = "model.onnx"
+_FALLBACK_ONNX_FILENAMES = (
+    "decoder_model_merged.onnx",
+    "model_fp16.onnx",
+    "model_q4.onnx",
+    "model_q4f16.onnx",
+    "model_int8.onnx",
+    "model_quantized.onnx",
+)
 _STAGED_MODEL_FILES = (
     "config.json",
     "generation_config.json",
@@ -287,11 +295,15 @@ def _discover_download_plan(
             chosen_genai_cfg, target_onnx = genai_match
 
     if target_onnx is None:
-        if "onnx/model.onnx" in file_set:
-            target_onnx = "onnx/model.onnx"
-        elif "model.onnx" in file_set:
-            target_onnx = "model.onnx"
-        else:
+        for name in (DEFAULT_ONNX_FILENAME, *_FALLBACK_ONNX_FILENAMES):
+            for rel_dir in ("onnx", ""):
+                candidate = posixpath.join(rel_dir, name)
+                if candidate in file_set:
+                    target_onnx = candidate
+                    break
+            if target_onnx is not None:
+                break
+        if target_onnx is None:
             onnx_files = sorted(f for f in repo_files if f.endswith(".onnx"))
             target_onnx = onnx_files[0] if onnx_files else None
 
@@ -661,9 +673,18 @@ class ModelContext:
     )
     _position_ids_dtype: np.dtype | None = field(default=None, init=False)
     _position_ids_checked: bool = field(default=False, init=False)
+    _has_use_cache_branch: bool | None = field(default=None, init=False)
+    _closed: bool = field(default=False, init=False, repr=False)
 
     def close(self) -> None:
-        """Release any temporary staging directory held by this context."""
+        """Release loaded runtimes and any temporary staging directory."""
+        self._closed = True
+        self._ort_session = None
+        self._empty_past_key_values = None
+        self.og_model = None
+        self._position_ids_dtype = None
+        self._position_ids_checked = False
+        self._has_use_cache_branch = None
         if self._temp_dir is not None:
             self._temp_dir.cleanup()
             self._temp_dir = None
@@ -676,6 +697,9 @@ class ModelContext:
 
     @property
     def ort_session(self) -> ort.InferenceSession:
+        if self._closed:
+            msg = "ModelContext is closed."
+            raise RuntimeError(msg)
         if self._ort_session is None:
             import onnxruntime as ort
 
@@ -691,8 +715,16 @@ class ModelContext:
                         os.path.join(self.model_path, "onnx", DEFAULT_ONNX_FILENAME),
                     ],
                 )
+            elif not os.path.isfile(os.path.join(self.model_path, "genai_config.json")):
+                for fallback in _FALLBACK_ONNX_FILENAMES:
+                    candidates.extend(
+                        [
+                            os.path.join(self.model_path, fallback),
+                            os.path.join(self.model_path, "onnx", fallback),
+                        ],
+                    )
             onnx_file = next(
-                (path for path in candidates if os.path.exists(path)),
+                (path for path in candidates if os.path.isfile(path)),
                 candidates[0],
             )
 
@@ -756,6 +788,16 @@ class ModelContext:
                     break
             self._position_ids_checked = True
         return self._position_ids_dtype
+
+    @property
+    def has_use_cache_branch(self) -> bool:
+        """Return True if the ORT graph declares a use_cache_branch input."""
+        if self._has_use_cache_branch is None:
+            self._has_use_cache_branch = any(
+                getattr(input_meta, "name", None) == "use_cache_branch"
+                for input_meta in self.ort_session.get_inputs()
+            )
+        return self._has_use_cache_branch
 
 
 def load_model(

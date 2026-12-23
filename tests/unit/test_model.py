@@ -1113,3 +1113,155 @@ class TestDownloadPatterns:
         mock_og_model.assert_called_once_with(str(nested))
         assert ctx.model_path == str(nested)
         assert ctx.max_context_length == 4096
+
+    def test_prefers_known_fallback_order_when_default_missing(self) -> None:
+        files = [
+            "config.json",
+            "tokenizer.json",
+            "onnx/model_bnb4.onnx",
+            "onnx/model_fp16.onnx",
+            "onnx/model_q4.onnx",
+        ]
+        fake_api = Mock()
+        fake_api.list_repo_files.return_value = files
+        with patch("huggingface_hub.HfApi", return_value=fake_api):
+            plan = model._discover_download_plan(
+                "fake/no-default",
+                backend="onnxruntime_optimized",
+            )
+
+        assert plan is not None
+        assert "onnx/model_fp16.onnx" in plan.patterns
+        assert "onnx/model_bnb4.onnx" not in plan.patterns
+
+
+class TestModelCompatAndLifecycle:
+    def test_close_releases_runtimes_and_blocks_ort_reload(self) -> None:
+        temp_dir = tempfile.TemporaryDirectory(prefix="ppl-close-")
+        staged = Path(temp_dir.name)
+        with model.ModelContext(
+            model_path=str(staged),
+            tokenizer=Mock(),
+            og_model=Mock(),
+            _temp_dir=temp_dir,
+        ) as ctx:
+            ctx._ort_session = Mock()
+            ctx._empty_past_key_values = {"past_key_values.0.key": np.zeros((1, 0))}
+            ctx._position_ids_checked = True
+            ctx._position_ids_dtype = np.dtype(np.int64)
+            ctx._has_use_cache_branch = True
+
+        assert not staged.exists()
+        assert ctx.og_model is None
+        assert ctx._ort_session is None
+        assert ctx._empty_past_key_values is None
+        assert ctx._position_ids_dtype is None
+        assert ctx._position_ids_checked is False
+        assert ctx._has_use_cache_branch is None
+        with pytest.raises(RuntimeError, match="closed"):
+            _ = ctx.ort_session
+        ctx.close()  # idempotent
+
+    @pytest.mark.parametrize(
+        "fallback_name",
+        ["decoder_model_merged.onnx", "model_q4.onnx"],
+    )
+    def test_ort_session_falls_back_to_known_onnx_filenames(
+        self,
+        tmp_path: Path,
+        fallback_name: str,
+    ) -> None:
+        onnx_dir = tmp_path / "onnx"
+        onnx_dir.mkdir()
+        onnx_path = onnx_dir / fallback_name
+        onnx_path.write_bytes(b"onnx")
+
+        ctx = model.ModelContext(model_path=str(onnx_dir), tokenizer=Mock())
+        with patch("onnxruntime.InferenceSession") as mock_session:
+            _ = ctx.ort_session
+
+        mock_session.assert_called_once_with(str(onnx_path))
+
+    def test_ort_session_does_not_fallback_when_genai_config_exists(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        (tmp_path / "genai_config.json").write_text(
+            json.dumps({"model": {"decoder": {"filename": "missing.onnx"}}}),
+        )
+        (tmp_path / "model_q4.onnx").write_bytes(b"onnx")
+
+        ctx = model.ModelContext(model_path=str(tmp_path), tokenizer=Mock())
+        with patch("onnxruntime.InferenceSession") as mock_session:
+            _ = ctx.ort_session
+
+        mock_session.assert_called_once_with(str(tmp_path / "missing.onnx"))
+
+    def test_has_use_cache_branch_detection(self) -> None:
+        fake_meta = Mock()
+        fake_meta.name = "use_cache_branch"
+        fake_session = Mock()
+        fake_session.get_inputs.return_value = [fake_meta]
+
+        ctx = model.ModelContext(model_path="/fake", tokenizer=Mock())
+        with patch("onnxruntime.InferenceSession", return_value=fake_session):
+            assert ctx.has_use_cache_branch is True
+            assert ctx.has_use_cache_branch is True
+        fake_session.get_inputs.assert_called_once()
+
+    def test_unsupported_model_type_falls_back_and_cleans_up(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        onnx_dir = _write_minimal_hf_repo(
+            tmp_path,
+            config={**_MINIMAL_HF_CONFIG, "model_type": "gpt_neox"},
+        )
+        monkeypatch.setattr(
+            model,
+            "_discover_download_plan",
+            lambda *_args, **_kwargs: None,
+        )
+        staged_paths: list[Path] = []
+
+        def reject_gpt_neox(path: str) -> Mock:
+            staged_paths.append(Path(path))
+            msg = "Unsupported model_type in config.json: gpt_neox"
+            raise RuntimeError(msg)
+
+        with (
+            patch(
+                "perplexity_calculator.model.snapshot_download",
+                return_value=str(tmp_path),
+            ),
+            patch("onnxruntime_genai.Model", side_effect=reject_gpt_neox),
+            patch("tokenizers.Tokenizer.from_file", return_value=Mock()),
+            model.load_model("fake/pythia") as ctx,
+        ):
+            assert ctx.og_model is None
+            assert ctx.model_path == str(onnx_dir)
+
+        assert len(staged_paths) == 1
+        assert not staged_paths[0].exists()
+
+    def test_build_genai_config_preserves_deep_layer_counts(self) -> None:
+        hf_cfg = {
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+            "hidden_size": 576,
+            "max_position_embeddings": 4096,
+            "model_type": "llama",
+            "num_attention_heads": 9,
+            "num_hidden_layers": 80,
+            "num_key_value_heads": 3,
+            "vocab_size": 65536,
+        }
+
+        result = model._build_genai_config(hf_cfg)
+
+        assert result is not None
+        decoder = result["model"]["decoder"]
+        assert decoder["num_hidden_layers"] == 80
+        assert decoder["num_key_value_heads"] == 3
+        assert decoder["head_size"] == 64
