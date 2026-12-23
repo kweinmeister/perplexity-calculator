@@ -28,6 +28,11 @@ def test_benchmark_perplexity(
 ) -> None:
     """Benchmark the perplexity calculation on a batch of test examples."""
     context, _ = loaded_model
+    benchmark.extra_info["num_texts"] = len(test_data)
+    benchmark.extra_info["total_chars"] = sum(len(text) for text in test_data)
+    benchmark.extra_info["total_tokens"] = sum(
+        len(context.tokenizer.encode(text)) for text in test_data
+    )
 
     def run_batch() -> None:
         data_utils.run_batch_perplexity(context, test_data, calc_fn)

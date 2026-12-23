@@ -118,6 +118,15 @@ class TestCalculatePerplexityOptimized:
         context.empty_past_key_values = {}
         return context
 
+    def test_short_input(self, mock_context: Mock) -> None:
+        mock_context.tokenizer.encode.return_value = np.array([123])
+        result = perplexity.calculate_perplexity_onnxruntime_optimized(
+            mock_context,
+            "hi",
+        )
+        assert result == float("inf")
+        mock_context.ort_session.run.assert_not_called()
+
     def test_calculation_flow_and_session_inputs(self, mock_context: Mock) -> None:
         input_ids = np.array([10, 20, 30], dtype=np.int32)
         mock_context.tokenizer.encode.return_value = input_ids
@@ -179,6 +188,73 @@ class TestCalculatePerplexityBaseline:
             "past_key_values.present_block.key": np.zeros((1, 0), dtype=np.float32)
         }
         return context
+
+    def test_short_input(self, mock_context: Mock) -> None:
+        mock_context.tokenizer.encode.return_value = np.array([123])
+        result = perplexity.calculate_perplexity_onnxruntime_baseline(
+            mock_context,
+            "hi",
+        )
+        assert result == float("inf")
+        mock_context.ort_session.run.assert_not_called()
+
+    def test_calculation_flow_analytical_and_masks(self, mock_context: Mock) -> None:
+        input_ids = np.array([10, 20, 30], dtype=np.int32)
+        mock_context.tokenizer.encode.return_value = input_ids
+
+        output_meta_0 = Mock()
+        output_meta_0.name = "logits"
+        output_meta_1 = Mock()
+        output_meta_1.name = "present.present_block.key"
+        mock_context.ort_session.get_outputs.return_value = [
+            output_meta_0,
+            output_meta_1,
+        ]
+
+        vocab_size = 50
+        logits_1 = np.zeros((1, 1, vocab_size), dtype=np.float32)
+        logits_1[0, 0, 20] = 10.0
+        logits_2 = np.zeros((1, 1, vocab_size), dtype=np.float32)
+        logits_2[0, 0, 30] = 10.0
+        kv_1 = np.full((1, 1), 1.0, dtype=np.float32)
+        kv_2 = np.full((1, 1), 2.0, dtype=np.float32)
+
+        mock_context.ort_session.run.side_effect = [
+            [logits_1, kv_1],
+            [logits_2, kv_2],
+        ]
+
+        score = perplexity.calculate_perplexity_onnxruntime_baseline(
+            mock_context,
+            "prediction text",
+        )
+
+        expected_nll = float(np.log(1.0 + (vocab_size - 1) * np.exp(-10.0)))
+        assert score == pytest.approx(np.exp(expected_nll), rel=1e-5)
+        assert mock_context.ort_session.run.call_count == 2
+
+        first_inputs = mock_context.ort_session.run.call_args_list[0].args[1]
+        second_inputs = mock_context.ort_session.run.call_args_list[1].args[1]
+        np.testing.assert_array_equal(
+            first_inputs["input_ids"],
+            np.array([[10]], dtype=np.int64),
+        )
+        np.testing.assert_array_equal(
+            first_inputs["attention_mask"],
+            np.ones((1, 1), dtype=np.int64),
+        )
+        np.testing.assert_array_equal(
+            second_inputs["input_ids"],
+            np.array([[20]], dtype=np.int64),
+        )
+        np.testing.assert_array_equal(
+            second_inputs["attention_mask"],
+            np.ones((1, 2), dtype=np.int64),
+        )
+        np.testing.assert_array_equal(
+            second_inputs["past_key_values.present_block.key"],
+            kv_1,
+        )
 
     def test_kv_cache_key_only_replaces_prefix(self, mock_context: Mock) -> None:
         input_ids = np.array([1, 2, 3], dtype=np.int64)

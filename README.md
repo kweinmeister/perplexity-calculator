@@ -71,23 +71,39 @@ options:
                    or 'onnxruntime_baseline' (default: onnxruntime_optimized)
 ```
 
+## Testing
+
+Run unit tests (no model download required):
+
+```bash
+uv run pytest
+```
+
+Run integration tests (defaults to `onnx-community/SmolLM2-135M-ONNX`):
+
+```bash
+uv run pytest tests/integration
+uv run pytest tests/integration --model onnx-community/Llama-3.2-1B-Instruct-ONNX
+```
+
 ## Benchmarking
 
 ### Time Benchmark
 
-Uses `pytest-benchmark` to compare calculation methods:
+Uses `pytest-benchmark` to compare calculation methods (recording `num_texts`, `total_chars`, and `total_tokens` in `extra_info`):
 
 ```bash
 uv run pytest benchmark_time.py
+uv run pytest benchmark_time.py --model onnx-community/Llama-3.2-1B-Instruct-ONNX
 ```
 
 ### Memory Benchmark
 
-Uses `memray` to profile memory usage:
+Uses `memray` to profile memory usage for a single backend:
 
 ```bash
-uv run memray run benchmark_memory.py
-uv run memray summary
+uv run memray run -o profile.bin benchmark_memory.py --method onnxruntime_optimized
+uv run memray summary profile.bin
 ```
 
 ## Contributing
