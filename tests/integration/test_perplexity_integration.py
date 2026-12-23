@@ -3,8 +3,7 @@ import os
 
 import pytest
 
-import model
-import perplexity
+from perplexity_calculator import model, perplexity
 
 logger = logging.getLogger(__name__)
 

@@ -6,8 +6,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-import model
-import perplexity
+from perplexity_calculator import model, perplexity
 
 logging.basicConfig(
     level=logging.INFO,
@@ -114,6 +113,7 @@ def _format_output(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
+        prog="perplexity-calc",
         description="Calculate perplexity of text using ONNX language models.",
     )
     parser.add_argument(
@@ -223,7 +223,3 @@ def main() -> None:
     except Exception:
         logger.exception("Error")
         sys.exit(1)
-
-
-if __name__ == "__main__":
-    main()

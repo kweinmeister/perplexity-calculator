@@ -3,7 +3,7 @@ from collections.abc import Generator
 import pytest
 
 import data_utils
-import model
+from perplexity_calculator import model
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:

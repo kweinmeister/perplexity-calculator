@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 import numpy as np
 
 if TYPE_CHECKING:
-    from model import ModelContext
+    from perplexity_calculator.model import ModelContext
 
 
 @dataclass(frozen=True)

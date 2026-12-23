@@ -7,7 +7,14 @@ from unittest.mock import Mock, patch
 import numpy as np
 import pytest
 
-import model
+from perplexity_calculator import model
+
+
+def _patch_snapshot(path: Path) -> Any:
+    return patch(
+        "perplexity_calculator.model.snapshot_download", return_value=str(path)
+    )
+
 
 _MINIMAL_HF_CONFIG: dict[str, Any] = {
     "hidden_size": 256,
@@ -207,7 +214,7 @@ class TestBosTokenResolution:
         fake_raw.compile.return_value = fake_raw
         fake_raw.token_to_id.return_value = token_to_id
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("tokenizers.Tokenizer.from_file", return_value=fake_raw),
         ):
             return (
@@ -297,7 +304,7 @@ class TestBosTokenResolution:
         fake_raw.compile.return_value = fake_raw
         fake_raw.token_to_id.side_effect = RuntimeError("unknown token")
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("tokenizers.Tokenizer.from_file", return_value=fake_raw),
         ):
             ctx = model.load_model("fake/err", backend="onnxruntime_optimized")
@@ -329,7 +336,7 @@ class TestBosTokenResolution:
         fake_og_tok.to_token_id.return_value = -1
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", return_value=Mock()),
             patch("onnxruntime_genai.Tokenizer", return_value=fake_og_tok),
             model.load_model("fake/synth-no-bos", backend="onnxruntime_genai") as ctx,
@@ -348,7 +355,7 @@ class TestBosTokenResolution:
         fake_og_tok.bos_token_id = 128000
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", return_value=Mock()),
             patch("onnxruntime_genai.Tokenizer", return_value=fake_og_tok),
             model.load_model("fake/repo-genai", backend="onnxruntime_genai") as ctx,
@@ -365,7 +372,7 @@ class TestBosTokenResolution:
         fake_og_tok.bos_token_id = 5
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", return_value=Mock()),
             patch("onnxruntime_genai.Tokenizer", return_value=fake_og_tok),
             model.load_model("fake/og-bos", backend="onnxruntime_genai") as ctx,
@@ -391,7 +398,7 @@ class TestLoadModelFallbackTokenizer:
         fake_raw_tokenizer.compile.return_value = fake_raw_tokenizer
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", side_effect=RuntimeError("unsupported")),
             patch(
                 "tokenizers.Tokenizer.from_file",
@@ -420,7 +427,7 @@ class TestLoadModelFallbackTokenizer:
         onnx_dir = _write_minimal_hf_repo(tmp_path)
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model") as mock_og_model,
             patch("tokenizers.Tokenizer.from_file", return_value=Mock()),
         ):
@@ -440,7 +447,7 @@ class TestLoadModelFallbackTokenizer:
         fake_og_tok = Mock()
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", return_value=fake_og_model) as mock_model,
             patch("onnxruntime_genai.Tokenizer", return_value=fake_og_tok),
         ):
@@ -455,7 +462,7 @@ class TestLoadModelFallbackTokenizer:
         tmp_path: Path,
     ) -> None:
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             pytest.raises(RuntimeError, match="Failed to initialize any tokenizer"),
         ):
             model.load_model("fake/empty", backend="onnxruntime_optimized")
@@ -593,7 +600,7 @@ class TestGenAIConfigSynthesis:
             return fake_og_model
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", side_effect=fake_model_cls),
             patch("onnxruntime_genai.Tokenizer", return_value=fake_og_tok),
             model.load_model("fake/smollm") as ctx,
@@ -613,7 +620,7 @@ class TestGenAIConfigSynthesis:
         _write_minimal_hf_repo(tmp_path, flat=True)
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", return_value=Mock()) as mock_model,
             patch("onnxruntime_genai.Tokenizer", return_value=Mock()),
             model.load_model("fake/flat") as ctx,
@@ -650,7 +657,7 @@ class TestGenAIConfigSynthesis:
             return Mock()
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", side_effect=fake_model_cls),
             patch("onnxruntime_genai.Tokenizer", return_value=Mock()),
             model.load_model("fake/existing-cfg") as ctx,
@@ -688,7 +695,7 @@ class TestGenAIConfigSynthesis:
             return Mock()
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", side_effect=fake_model_cls),
             patch("onnxruntime_genai.Tokenizer", return_value=Mock()),
             model.load_model("fake/rel-subdir") as ctx,
@@ -706,7 +713,7 @@ class TestGenAIConfigSynthesis:
         _write_minimal_hf_repo(tmp_path, onnx_filename="model_q4f16.onnx")
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("tokenizers.Tokenizer.from_file", return_value=Mock()),
         ):
             ctx = model.load_model("fake/quantized-only")
@@ -728,7 +735,7 @@ class TestGenAIConfigSynthesis:
             raise RuntimeError(msg)
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", side_effect=failing_model),
             patch("tokenizers.Tokenizer.from_file", return_value=fake_raw_tokenizer),
         ):
@@ -751,7 +758,7 @@ class TestGenAIConfigSynthesis:
             return Mock()
 
         with (
-            patch("model.snapshot_download", return_value=str(tmp_path)),
+            _patch_snapshot(tmp_path),
             patch("onnxruntime_genai.Model", side_effect=capture_model),
             patch(
                 "onnxruntime_genai.Tokenizer",

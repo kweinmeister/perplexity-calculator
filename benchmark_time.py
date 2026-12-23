@@ -3,8 +3,7 @@ from typing import Any
 import pytest
 
 import data_utils
-import model
-import perplexity
+from perplexity_calculator import model, perplexity
 
 
 @pytest.fixture

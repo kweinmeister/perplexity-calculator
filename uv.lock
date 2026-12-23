@@ -495,13 +495,12 @@ wheels = [
 [[package]]
 name = "perplexity-calculator"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
 dependencies = [
     { name = "huggingface-hub" },
     { name = "numpy" },
     { name = "onnxruntime" },
     { name = "onnxruntime-genai" },
-    { name = "pyyaml" },
     { name = "tokenizers" },
 ]
 
@@ -510,6 +509,7 @@ dev = [
     { name = "memray" },
     { name = "pytest" },
     { name = "pytest-benchmark" },
+    { name = "pyyaml" },
     { name = "ruff" },
     { name = "ty" },
 ]
@@ -520,7 +520,6 @@ requires-dist = [
     { name = "numpy", specifier = ">=2.5.2" },
     { name = "onnxruntime", specifier = ">=1.32.0" },
     { name = "onnxruntime-genai", specifier = ">=0.15.2" },
-    { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "tokenizers", specifier = ">=1.0.0" },
 ]
 
@@ -529,6 +528,7 @@ dev = [
     { name = "memray", specifier = ">=1.20.0" },
     { name = "pytest", specifier = ">=9.1.1" },
     { name = "pytest-benchmark", specifier = ">=5.2.3" },
+    { name = "pyyaml", specifier = ">=6.0.3" },
     { name = "ruff", specifier = ">=0.17.8" },
     { name = "ty", specifier = ">=1.5.0" },
 ]
