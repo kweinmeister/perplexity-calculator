@@ -7,6 +7,7 @@ requires-python = ">=3.12"
 dependencies = [
     "huggingface-hub>=1.27.0",
     "numpy>=2.5.2",
+    "onnxruntime>=1.32.0",
     "onnxruntime-genai>=0.15.2",
     "tokenizers>=1.0.0",
     "pyyaml>=6.0.3",
@@ -17,14 +18,21 @@ dev = [
     "memray>=1.20.0",
     "pytest>=9.1.1",
     "pytest-benchmark>=5.2.3",
-    "ruff>=0.16.3",
-    "ty>=0.0.72",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
 ]
 
-[tool.pyrefly]
-search-path = ["typings"]
-site-package-path = ["typings"]
-infer-with-first-use = false
+[tool.uv]
+package = false
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "C4", "PIE", "PT", "RUF"]
 
 [tool.ty.environment]
 extra-paths = ["typings"]
+
+[tool.ty.terminal]
+error-on-warning = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]

@@ -10,11 +10,16 @@ from model import ModelContext
 
 class TestMethodsRegistry:
     def test_exposes_all_backends(self) -> None:
-        assert perplexity.METHODS == {
-            "onnxruntime_optimized": perplexity.calculate_perplexity_onnxruntime_optimized,
+        expected = {
+            "onnxruntime_optimized": (
+                perplexity.calculate_perplexity_onnxruntime_optimized
+            ),
             "onnxruntime_genai": perplexity.calculate_perplexity_onnxruntime_genai,
-            "onnxruntime_baseline": perplexity.calculate_perplexity_onnxruntime_baseline,
+            "onnxruntime_baseline": (
+                perplexity.calculate_perplexity_onnxruntime_baseline
+            ),
         }
+        assert expected == perplexity.METHODS
 
 
 class TestProcessLogitsChunk:

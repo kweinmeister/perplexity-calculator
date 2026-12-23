@@ -76,7 +76,8 @@ def test_perplexity_functions(
             assert actual == pytest.approx(expected, rel=5e-2)
         else:
             logger.warning(
-                "Skipping consistency check: Could not match active model file to expected keys %s",
+                "Skipping consistency check: Could not match active model file "
+                "to expected keys %s",
                 list(entry.keys()),
             )
     else:

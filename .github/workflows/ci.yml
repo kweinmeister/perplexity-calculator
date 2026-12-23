@@ -7,35 +7,46 @@ on:
   pull_request:
     branches:
       - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # ratchet:actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # ratchet:astral-sh/setup-uv@v7
         with:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
+          cache-python: true
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
+      - name: Install Python
+        run: uv python install
 
       - name: Install dependencies
-        run: uv sync --all-groups
+        run: uv sync --locked --all-groups
 
       - name: Ruff Check
-        run: uv run ruff check . --output-format github
+        run: uv run --no-sync ruff check . --output-format github
 
       - name: Ruff Format
-        run: uv run ruff format --check .
+        run: uv run --no-sync ruff format --check --diff .
 
       - name: Run type check
-        run: uv run ty check --output-format github
+        run: uv run --no-sync ty check --output-format github
 
       - name: Run tests
-        run: uv run pytest tests/unit
+        run: uv run --no-sync pytest
