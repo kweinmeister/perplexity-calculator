@@ -4,8 +4,8 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 
-import perplexity
-from model import ModelContext
+from perplexity_calculator import perplexity
+from perplexity_calculator.model import ModelContext
 
 
 class TestMethodsRegistry:

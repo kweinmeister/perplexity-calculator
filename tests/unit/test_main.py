@@ -7,9 +7,7 @@ from unittest.mock import MagicMock, Mock
 
 import pytest
 
-import main
-import model
-import perplexity
+from perplexity_calculator import main, model, perplexity
 
 
 def _make_fake_ctx(
@@ -69,7 +67,7 @@ class TestMainCLI:
             "onnxruntime_optimized",
             lambda _ctx, _text, **_kwargs: _fake_result(8.9648),
         )
-        monkeypatch.setattr(main.sys, "argv", ["main.py", "hello world"])
+        monkeypatch.setattr(main.sys, "argv", ["perplexity-calc", "hello world"])
 
         main.main()
 
@@ -83,7 +81,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--method", "does_not_exist", "hello"],
+            ["perplexity-calc", "--method", "does_not_exist", "hello"],
         )
 
         with pytest.raises(SystemExit) as exc_info:
@@ -120,7 +118,7 @@ class TestMainCLI:
             "stdin",
             io.StringIO("Hello world! This is a short sentence.\n"),
         )
-        monkeypatch.setattr(main.sys, "argv", ["main.py"])
+        monkeypatch.setattr(main.sys, "argv", ["perplexity-calc"])
 
         main.main()
 
@@ -155,7 +153,7 @@ class TestMainCLI:
             "stdin",
             io.StringIO("    def f():\n        return 1\n\n"),
         )
-        monkeypatch.setattr(main.sys, "argv", ["main.py"])
+        monkeypatch.setattr(main.sys, "argv", ["perplexity-calc"])
 
         main.main()
 
@@ -180,7 +178,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--method", "onnxruntime_genai", "hello world"],
+            ["perplexity-calc", "--method", "onnxruntime_genai", "hello world"],
         )
 
         main.main()
@@ -216,7 +214,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--method", "onnxruntime_genai", sample],
+            ["perplexity-calc", "--method", "onnxruntime_genai", sample],
         )
 
         main.main()
@@ -241,7 +239,7 @@ class TestMainCLI:
             "load_model",
             lambda _model_id, **_kwargs: pytest.fail("load_model should not be called"),
         )
-        monkeypatch.setattr(main.sys, "argv", ["main.py", ""])
+        monkeypatch.setattr(main.sys, "argv", ["perplexity-calc", ""])
 
         with pytest.raises(SystemExit) as exc_info:
             main.main()
@@ -263,7 +261,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--method", "onnxruntime_genai", "hello world"],
+            ["perplexity-calc", "--method", "onnxruntime_genai", "hello world"],
         )
 
         with pytest.raises(SystemExit) as exc_info:
@@ -283,7 +281,7 @@ class TestMainCLI:
             raise RuntimeError(msg)
 
         monkeypatch.setattr(model, "load_model", fail_load)
-        monkeypatch.setattr(main.sys, "argv", ["main.py", "hello world"])
+        monkeypatch.setattr(main.sys, "argv", ["perplexity-calc", "hello world"])
 
         with pytest.raises(SystemExit) as exc_info:
             main.main()
@@ -313,7 +311,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--format", "json", "hello world"],
+            ["perplexity-calc", "--format", "json", "hello world"],
         )
 
         main.main()
@@ -347,7 +345,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--format", "json", "hi"],
+            ["perplexity-calc", "--format", "json", "hi"],
         )
 
         main.main()
@@ -389,7 +387,7 @@ class TestMainCLI:
             fake_score,
         )
 
-        monkeypatch.setattr(main.sys, "argv", ["main.py", "--file", str(doc)])
+        monkeypatch.setattr(main.sys, "argv", ["perplexity-calc", "--file", str(doc)])
         main.main()
         assert capsys.readouterr().out.strip() == f"{doc}\t5.5000"
         assert received == ["Hello file world."]
@@ -397,7 +395,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--file", str(doc), "--format", "json"],
+            ["perplexity-calc", "--file", str(doc), "--format", "json"],
         )
         main.main()
         assert json.loads(capsys.readouterr().out) == [
@@ -435,7 +433,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--file", str(doc1), "--file", str(doc2)],
+            ["perplexity-calc", "--file", str(doc1), "--file", str(doc2)],
         )
         main.main()
         assert len(load_calls) == 1
@@ -449,7 +447,7 @@ class TestMainCLI:
             main.sys,
             "argv",
             [
-                "main.py",
+                "perplexity-calc",
                 "--file",
                 str(doc1),
                 "--file",
@@ -496,7 +494,9 @@ class TestMainCLI:
             lambda _ctx, text, **_kwargs: scores[text],
         )
 
-        monkeypatch.setattr(main.sys, "argv", ["main.py", "--batch", str(batch)])
+        monkeypatch.setattr(
+            main.sys, "argv", ["perplexity-calc", "--batch", str(batch)]
+        )
         main.main()
         assert len(load_calls) == 1
         assert capsys.readouterr().out.splitlines() == [
@@ -508,7 +508,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--batch", str(batch), "--format", "json"],
+            ["perplexity-calc", "--batch", str(batch), "--format", "json"],
         )
         main.main()
         assert len(load_calls) == 1
@@ -555,7 +555,9 @@ class TestMainCLI:
             "onnxruntime_optimized",
             fake_score,
         )
-        monkeypatch.setattr(main.sys, "argv", ["main.py", "--batch", str(batch)])
+        monkeypatch.setattr(
+            main.sys, "argv", ["perplexity-calc", "--batch", str(batch)]
+        )
 
         main.main()
 
@@ -577,21 +579,25 @@ class TestMainCLI:
         )
 
         missing = tmp_path / "missing.txt"
-        monkeypatch.setattr(main.sys, "argv", ["main.py", "--file", str(missing)])
+        monkeypatch.setattr(
+            main.sys, "argv", ["perplexity-calc", "--file", str(missing)]
+        )
         with pytest.raises(SystemExit) as exc_info:
             main.main()
         assert exc_info.value.code == 1
 
         empty = tmp_path / "empty.txt"
         empty.write_text("   \n", encoding="utf-8")
-        monkeypatch.setattr(main.sys, "argv", ["main.py", "--file", str(empty)])
+        monkeypatch.setattr(main.sys, "argv", ["perplexity-calc", "--file", str(empty)])
         with pytest.raises(SystemExit) as exc_info:
             main.main()
         assert exc_info.value.code == 1
 
         empty_batch = tmp_path / "empty_batch.txt"
         empty_batch.write_text("\n   \n", encoding="utf-8")
-        monkeypatch.setattr(main.sys, "argv", ["main.py", "--batch", str(empty_batch)])
+        monkeypatch.setattr(
+            main.sys, "argv", ["perplexity-calc", "--batch", str(empty_batch)]
+        )
         with pytest.raises(SystemExit) as exc_info:
             main.main()
         assert exc_info.value.code == 1
@@ -605,9 +611,9 @@ class TestMainCLI:
         f.write_text("hello", encoding="utf-8")
 
         for argv in (
-            ["main.py", "--file", str(f), "positional"],
-            ["main.py", "--batch", str(f), "positional"],
-            ["main.py", "--file", str(f), "--batch", str(f)],
+            ["perplexity-calc", "--file", str(f), "positional"],
+            ["perplexity-calc", "--batch", str(f), "positional"],
+            ["perplexity-calc", "--file", str(f), "--batch", str(f)],
         ):
             monkeypatch.setattr(main.sys, "argv", argv)
             with pytest.raises(SystemExit) as exc_info:
@@ -641,9 +647,9 @@ class TestMainCLI:
         )
 
         for args in (
-            ["main.py", "hello"],
-            ["main.py", "--bos", "hello"],
-            ["main.py", "--no-bos", "hello"],
+            ["perplexity-calc", "hello"],
+            ["perplexity-calc", "--bos", "hello"],
+            ["perplexity-calc", "--no-bos", "hello"],
         ):
             monkeypatch.setattr(main.sys, "argv", args)
             main.main()
@@ -667,7 +673,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--bos", "--batch", str(batch)],
+            ["perplexity-calc", "--bos", "--batch", str(batch)],
         )
 
         with pytest.raises(SystemExit) as exc_info:
@@ -699,7 +705,7 @@ class TestMainCLI:
         monkeypatch.setattr(
             main.sys,
             "argv",
-            ["main.py", "--no-bos", "--batch", str(batch)],
+            ["perplexity-calc", "--no-bos", "--batch", str(batch)],
         )
 
         main.main()

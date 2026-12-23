@@ -1,116 +1,130 @@
 # Perplexity Calculator
 
-A Python tool to calculate the perplexity of text using ONNX-based Language Models. This project provides multiple methods to compute perplexity, allowing for performance comparisons between [`onnxruntime-genai`](https://github.com/microsoft/onnxruntime-genai) and standard [`onnxruntime`](https://github.com/microsoft/onnxruntime) approaches.
-
-## Project Structure
-
-- `main.py`: Entry point for the CLI.
-- `perplexity.py`: Core logic for perplexity calculation methods and backend registry.
-- `model.py`: Model loading, staging, tokenizer adaptation, BOS resolution, and context management.
-- `data_utils.py`: Test/benchmark YAML loading and batch execution helpers.
-- `benchmark_*.py`: Scripts for performance profiling.
-
-## Features
-
-- **Backend Comparison**: Tools to evaluate scoring performance across different ONNX runtimes.
-- **Flexible Input**: Accepts text via command-line arguments or standard input (stdin).
-- **Custom Models**: Support for specifying different Hugging Face model IDs (must be ONNX compatible).
-
-### Calculation Backends
-
-| Method | Description |
-| :--- | :--- |
-| `onnxruntime_optimized` | (Default) Single-pass calculation using ONNX Runtime (fastest for scoring). |
-| `onnxruntime_genai` | Uses the `onnxruntime-genai` API to process tokens sequentially (requires `genai_config.json`). |
-| `onnxruntime_baseline` | Sequential execution with manual KV caching (for reference/debugging). |
-
-### Recommended Model
-
-For a lightweight and tested starting point, we recommend using [`SmolLM2-135M-ONNX`](https://huggingface.co/onnx-community/SmolLM2-135M-ONNX).
+A CLI for scoring text perplexity locally with ONNX language models on CPU, without PyTorch or a GPU. It supports both [`onnxruntime`](https://github.com/microsoft/onnxruntime) and [`onnxruntime-genai`](https://github.com/microsoft/onnxruntime-genai) so you can score text directly or benchmark the two runtimes side by side.
 
 ## Installation
 
-This project is managed with [`uv`](https://github.com/astral-sh/uv).
+Requires Python 3.12+ and [`uv`](https://github.com/astral-sh/uv).
 
-1. **Clone the repository:**
+Run without cloning:
 
-    ```bash
-    git clone https://github.com/kweinmeister/perplexity-calculator
-    cd perplexity-calculator
-    ```
+```bash
+uvx --from git+https://github.com/kweinmeister/perplexity-calculator perplexity-calc "The quick brown fox jumps over the lazy dog"
+```
 
-2. **Install dependencies:**
+Or install globally as a CLI tool:
 
-    ```bash
-    uv sync
-    ```
+```bash
+uv tool install git+https://github.com/kweinmeister/perplexity-calculator
+perplexity-calc "The quick brown fox jumps over the lazy dog"
+```
+
+For local development:
+
+```bash
+git clone https://github.com/kweinmeister/perplexity-calculator
+cd perplexity-calculator
+uv sync --all-groups
+```
 
 ## Usage
 
-Calculate perplexity for a simple string:
+Run `perplexity-calc` directly if installed globally, or prefix with `uv run` inside a local clone (`uv run python -m perplexity_calculator` also works).
+
+Score a string or pipe via stdin:
 
 ```bash
-uv run main.py "The quick brown fox jumps over the lazy dog"
+perplexity-calc "The quick brown fox jumps over the lazy dog"
+echo "Hello world" | perplexity-calc --method onnxruntime_optimized
 ```
 
-Or pipe text via stdin:
+Score multiple files or a line-delimited batch file while loading the model once:
 
 ```bash
-echo "Hello world" | uv run main.py --method onnxruntime_optimized
+perplexity-calc --file doc1.txt --file doc2.txt
+perplexity-calc --batch inputs.txt
 ```
 
-### Advanced Options
+Output JSON instead of plain text:
 
 ```bash
-usage: main.py [-h] [--file PATH] [--batch PATH] [--model MODEL]
-               [--method METHOD] [--format {text,json}] [--bos | --no-bos]
-               [text]
+perplexity-calc --format json "The quick brown fox jumps over the lazy dog"
+perplexity-calc --batch inputs.txt --format json
+```
+
+Force-prepend or strip the leading BOS token:
+
+```bash
+perplexity-calc --bos "Hello"
+perplexity-calc --no-bos "Hello world"
+```
+
+### Options
+
+```text
+usage: perplexity-calc [-h] [--file PATH] [--batch PATH] [--model MODEL]
+                       [--method {onnxruntime_optimized,onnxruntime_genai,onnxruntime_baseline}]
+                       [--format {text,json}] [--bos | --no-bos]
+                       [text]
+
+Calculate perplexity of text using ONNX language models.
+
+positional arguments:
+  text                  Input text to interpret. If not provided, reads from
+                        stdin.
 
 options:
   -h, --help            show this help message and exit
-  --file PATH           Read input text from PATH (repeatable for batch scoring)
-  --batch PATH          Read multiple inputs from PATH, one text per non-empty line
-  --model MODEL         Hugging Face model ID (default: onnx-community/SmolLM2-135M-ONNX)
-  --method METHOD       Calculation method: 'onnxruntime_optimized', 'onnxruntime_genai',
-                        or 'onnxruntime_baseline' (default: onnxruntime_optimized)
-  --format {text,json}  Output format (default: text)
-  --bos, --no-bos       Force prepending (--bos) or stripping (--no-bos) a leading BOS
-                        token. Default uses tokenizer output as-is.
+  --file PATH           Read input text from PATH (repeatable for batch
+                        scoring).
+  --batch PATH          Read multiple inputs from PATH, one text per non-empty
+                        line.
+  --model MODEL         Hugging Face model ID
+  --method {onnxruntime_optimized,onnxruntime_genai,onnxruntime_baseline}
+                        Calculation method
+  --format {text,json}  Output format (default: text).
+  --bos, --no-bos       Force prepending (--bos) or stripping (--no-bos) a
+                        leading BOS token. Default uses tokenizer output as-
+                        is.
 ```
 
-#### File, Batch, JSON, and BOS Examples
+Defaults: `--model` is [`onnx-community/SmolLM2-135M-ONNX`](https://huggingface.co/onnx-community/SmolLM2-135M-ONNX) (downloaded from Hugging Face and cached on first run), `--method` is `onnxruntime_optimized`, and `--format` is `text`. Positional text cannot be combined with `--file` or `--batch`, and `--file` cannot be combined with `--batch`.
 
-Score one or more files while loading the model once:
+### Output and Exit Codes
 
-```bash
-uv run main.py --file doc1.txt --file doc2.txt
-```
+- Single input (positional text or stdin): prints a float rounded to 4 decimal places in `text` mode, or a JSON object with `perplexity`, `token_count`, and `mean_nll` in `json` mode.
+- Multiple inputs (`--file` or `--batch`): prints `<source>\t<ppl>` per line in `text` mode, or a JSON array where each object includes `source` (`<path>` or `<path>:<line>`).
+- `token_count` includes any leading BOS token; `mean_nll` is averaged over the `token_count - 1` next-token predictions. Inputs shorter than 2 tokens yield `inf` in `text` mode and `null` in `json` mode.
+- Logs go to `stderr` so `stdout` stays safe to pipe. Empty or missing inputs and `--bos` on a model without a configured BOS ID exit with `1`; invalid CLI flags exit with `2`; `Ctrl+C` exits with `130`.
 
-Score a batch file (one input per non-empty line):
+## Backends and How Scoring Works
 
-```bash
-uv run main.py --batch inputs.txt
-```
+| Method | Description |
+| :--- | :--- |
+| `onnxruntime_optimized` | Default. Single-pass forward inference with ONNX Runtime; fastest option for scoring. |
+| `onnxruntime_genai` | Sequential scoring via the `onnxruntime-genai` `Generator` API. |
+| `onnxruntime_baseline` | Sequential ONNX Runtime inference with manual KV caching (reference backend). |
 
-Emit structured JSON (`perplexity`, `token_count`, and `mean_nll`; non-finite values serialize as `null`, and `token_count` counts all input tokens including any leading BOS token while `mean_nll` averages over the `token_count - 1` scored tokens):
+All backends compute negative log-likelihood in chunked `float64` to avoid overflow on `float16` or large-vocabulary models, then return `exp(mean_nll)`.
 
-```bash
-uv run main.py --format json "The quick brown fox jumps over the lazy dog"
-uv run main.py --batch inputs.txt --format json
-```
+The two plain ONNX Runtime backends skip GenAI initialization and load the tokenizer directly with `tokenizers`. When using `onnxruntime_genai`, if the Hugging Face repo does not ship a `genai_config.json` (or external weight files need to sit beside it), the tool synthesizes one from `config.json` in a temporary directory and cleans it up on exit.
 
-Explicitly prepend or strip the leading BOS token:
+BOS token IDs are resolved from `tokenizer_config.json`, falling back to `config.json` and then `genai_config.json`. Passing `--bos` when no BOS ID is configured exits before scoring; passing `--no-bos` logs a warning and leaves tokenization unchanged.
 
-```bash
-uv run main.py --bos "Hello"
-uv run main.py --no-bos "Hello world"
-```
+## Project Structure
 
-Single inputs (positional text or stdin) emit a bare float (`f"{ppl:.4f}"`) in `text` mode and a JSON object in `json` mode. Flagged file inputs (`--file` and `--batch`) always emit `<source>\t<ppl>` per line in `text` mode and a JSON array with a `source` field (`<path>` or `<path>:<line>`) in `json` mode.
+- `src/perplexity_calculator/`
+  - `main.py`: CLI entry point (`perplexity-calc`), input loading, and output formatting.
+  - `perplexity.py`: Scoring math, BOS handling, `PerplexityResult`, and backend registry.
+  - `model.py`: Hugging Face download, `genai_config.json` synthesis/staging, tokenizer adapter, and `ModelContext`.
+  - `__main__.py`: Entry point for `python -m perplexity_calculator`.
+- `data_utils.py`: YAML loading and batch helpers for tests and benchmarks (reads `test_data.yaml`).
+- `benchmark_time.py`, `benchmark_memory.py`: Time and memory profiling scripts.
+- `tests/`: Unit and integration test suites.
 
 ## Testing
 
-Run unit tests (no model download required; default via `testpaths` in `pyproject.toml`):
+Run unit tests (no model download required; `testpaths` defaults to `tests/unit`):
 
 ```bash
 uv run pytest
@@ -127,7 +141,7 @@ uv run pytest tests/integration --model onnx-community/Llama-3.2-1B-Instruct-ONN
 
 ### Time Benchmark
 
-Uses `pytest-benchmark` to compare calculation methods (recording `num_texts`, `total_chars`, and `total_tokens` in `extra_info`):
+Uses `pytest-benchmark` to compare backends (records `num_texts`, `total_chars`, and `total_tokens` in `extra_info`):
 
 ```bash
 uv run pytest benchmark_time.py
@@ -136,17 +150,13 @@ uv run pytest benchmark_time.py --model onnx-community/Llama-3.2-1B-Instruct-ONN
 
 ### Memory Benchmark
 
-Uses `memray` to profile memory usage for a single backend:
+Uses `memray` to profile a single backend:
 
 ```bash
 uv run memray run -f -o memory_profile.bin benchmark_memory.py --method onnxruntime_optimized
 uv run memray summary memory_profile.bin
 ```
 
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
 ## License
 
-This project is licensed under the Apache License 2.0 - see the [LICENSE](LICENSE) file for details.
+Apache License 2.0. See [LICENSE](LICENSE).

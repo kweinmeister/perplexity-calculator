@@ -4,8 +4,8 @@ from typing import TYPE_CHECKING
 import yaml
 
 if TYPE_CHECKING:
-    from model import ModelContext
-    from perplexity import PerplexityResult, Scorer
+    from perplexity_calculator.model import ModelContext
+    from perplexity_calculator.perplexity import PerplexityResult, Scorer
 
 DEFAULT_TEST_DATA_PATH = Path(__file__).parent / "test_data.yaml"
 

@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 import benchmark_memory
-import model
+from perplexity_calculator import model
 
 
 class TestBenchmarkMemory:

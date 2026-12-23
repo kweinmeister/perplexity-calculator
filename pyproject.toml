@@ -1,8 +1,10 @@
 [project]
 name = "perplexity-calculator"
 version = "0.1.0"
-description = "A perplexity calculator for Large Language Models using ONNX Runtime GenAI."
+description = "A perplexity calculator for Large Language Models using ONNX Runtime and ONNX Runtime GenAI."
 readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "huggingface-hub>=1.27.0",
@@ -10,20 +12,24 @@ dependencies = [
     "onnxruntime>=1.32.0",
     "onnxruntime-genai>=0.15.2",
     "tokenizers>=1.0.0",
-    "pyyaml>=6.0.3",
 ]
+
+[project.scripts]
+perplexity-calc = "perplexity_calculator.main:main"
+
+[build-system]
+requires = ["uv_build>=0.9.0,<0.15.0"]
+build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
     "memray>=1.20.0",
     "pytest>=9.1.1",
     "pytest-benchmark>=5.2.3",
+    "pyyaml>=6.0.3",
     "ruff>=0.17.8",
     "ty>=1.5.0",
 ]
-
-[tool.uv]
-package = false
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "SIM", "C4", "PIE", "PT", "RUF"]

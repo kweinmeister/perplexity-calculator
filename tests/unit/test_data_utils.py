@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 import data_utils
-import model
+from perplexity_calculator import model
 
 
 class TestDataUtils:
@@ -34,7 +34,7 @@ class TestDataUtils:
         assert data_utils.get_test_texts(data) == ["first", "second"]
 
     def test_run_batch_perplexity_calls_fn_for_each_text(self) -> None:
-        from perplexity import PerplexityResult
+        from perplexity_calculator.perplexity import PerplexityResult
 
         ctx = model.ModelContext(model_path="/fake", tokenizer=Mock())
         scores = {

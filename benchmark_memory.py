@@ -1,8 +1,7 @@
 import argparse
 
 import data_utils
-import model
-import perplexity
+from perplexity_calculator import model, perplexity
 
 
 def profile_batch(
