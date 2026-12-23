@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, cast
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol, cast
 
 import numpy as np
 
@@ -8,6 +9,85 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from model import ModelContext
+
+
+@dataclass(frozen=True)
+class PerplexityResult:
+    """Structured perplexity scoring result for a single input.
+
+    ``token_count`` is the total number of input tokens (including any leading
+    BOS token); ``mean_nll`` is averaged over the ``token_count - 1`` scored
+    prediction steps.
+    """
+
+    perplexity: float
+    token_count: int
+    mean_nll: float
+
+    @classmethod
+    def too_short(cls, token_count: int) -> PerplexityResult:
+        """Return an undefined result when fewer than two tokens are present."""
+        return cls(
+            perplexity=float("inf"),
+            token_count=token_count,
+            mean_nll=float("inf"),
+        )
+
+    @classmethod
+    def from_mean_nll(cls, mean_nll: float, token_count: int) -> PerplexityResult:
+        """Build a result from a computed mean negative log-likelihood."""
+        return cls(
+            perplexity=float(np.exp(mean_nll)),
+            token_count=token_count,
+            mean_nll=mean_nll,
+        )
+
+
+class Scorer(Protocol):
+    def __call__(
+        self,
+        context: ModelContext,
+        text: str,
+        *,
+        bos: bool | None = None,
+    ) -> PerplexityResult: ...
+
+
+def require_bos_token_id(context: ModelContext) -> int:
+    """Return the model's resolved BOS token ID or raise ValueError if absent."""
+    bos_id = context.bos_token_id
+    if bos_id is not None and bos_id >= 0:
+        return bos_id
+    msg = (
+        "Cannot prepend BOS token: no BOS token ID is configured for this "
+        "model/tokenizer."
+    )
+    raise ValueError(msg)
+
+
+def _encode_input_ids(
+    context: ModelContext,
+    text: str,
+    *,
+    bos: bool | None = None,
+) -> np.ndarray:
+    """Encode text and optionally force-prepend (True) or strip (False) BOS."""
+    input_ids = np.asarray(context.tokenizer.encode(text))
+    if bos is True:
+        bos_id = require_bos_token_id(context)
+        if len(input_ids) == 0 or int(input_ids[0]) != bos_id:
+            dtype = input_ids.dtype if len(input_ids) > 0 else np.int32
+            return np.concatenate([np.array([bos_id], dtype=dtype), input_ids])
+    elif bos is False:
+        bos_id = context.bos_token_id
+        if (
+            bos_id is not None
+            and bos_id >= 0
+            and len(input_ids) > 0
+            and int(input_ids[0]) == bos_id
+        ):
+            return input_ids[1:]
+    return input_ids
 
 
 def _compute_nll_sum(
@@ -42,8 +122,13 @@ def _process_logits_chunk(
     return _compute_nll_sum(chunk_logits, chunk_targets), len(chunk_targets)
 
 
-def calculate_perplexity_onnxruntime_genai(context: ModelContext, text: str) -> float:
-    """Calculate perplexity sequentially using the ONNX Runtime GenAI API."""
+def score_onnxruntime_genai(
+    context: ModelContext,
+    text: str,
+    *,
+    bos: bool | None = None,
+) -> PerplexityResult:
+    """Score text sequentially using the ONNX Runtime GenAI API."""
     model = context.og_model
     if model is None:
         msg = "ONNX GenAI model is not loaded."
@@ -51,11 +136,10 @@ def calculate_perplexity_onnxruntime_genai(context: ModelContext, text: str) -> 
 
     import onnxruntime_genai as og
 
-    tokenizer = context.tokenizer
-    input_ids = tokenizer.encode(text)
-
-    if len(input_ids) < 2:
-        return float("inf")
+    input_ids = _encode_input_ids(context, text, bos=bos)
+    token_count = len(input_ids)
+    if token_count < 2:
+        return PerplexityResult.too_short(token_count)
 
     generator = og.Generator(model, og.GeneratorParams(model))
 
@@ -93,21 +177,22 @@ def calculate_perplexity_onnxruntime_genai(context: ModelContext, text: str) -> 
         nll_sum += chunk_nll_sum
         count += chunk_count
 
-    return float(np.exp(nll_sum / count))
+    return PerplexityResult.from_mean_nll(nll_sum / count, token_count)
 
 
-def calculate_perplexity_onnxruntime_optimized(
+def score_onnxruntime_optimized(
     context: ModelContext,
     text: str,
-) -> float:
-    """Calculate perplexity using single-pass ONNX Runtime inference."""
-    tokenizer = context.tokenizer
+    *,
+    bos: bool | None = None,
+) -> PerplexityResult:
+    """Score text using single-pass ONNX Runtime inference."""
+    input_ids = _encode_input_ids(context, text, bos=bos)
+    token_count = len(input_ids)
+    if token_count < 2:
+        return PerplexityResult.too_short(token_count)
+
     session = context.ort_session
-
-    input_ids = tokenizer.encode(text)
-    if len(input_ids) < 2:
-        return float("inf")
-
     input_ids_int64 = input_ids.astype(np.int64)
     if len(input_ids_int64.shape) == 1:
         input_ids_int64 = np.expand_dims(input_ids_int64, axis=0)
@@ -125,22 +210,22 @@ def calculate_perplexity_onnxruntime_optimized(
     targets = input_ids_int64[0, 1:]  # [SeqLen-1]
 
     mean_nll = _compute_nll_sum(shift_logits, targets) / len(targets)
+    return PerplexityResult.from_mean_nll(mean_nll, token_count)
 
-    return float(np.exp(mean_nll))
 
-
-def calculate_perplexity_onnxruntime_baseline(
+def score_onnxruntime_baseline(
     context: ModelContext,
     text: str,
-) -> float:
-    """Calculate perplexity using sequential execution with manual KV caching."""
-    tokenizer = context.tokenizer
+    *,
+    bos: bool | None = None,
+) -> PerplexityResult:
+    """Score text using sequential execution with manual KV caching."""
+    input_ids = _encode_input_ids(context, text, bos=bos)
+    token_count = len(input_ids)
+    if token_count < 2:
+        return PerplexityResult.too_short(token_count)
+
     session = context.ort_session
-
-    input_ids = tokenizer.encode(text)
-    if len(input_ids) < 2:
-        return float("inf")
-
     input_ids_int64 = input_ids.astype(np.int64)
     past_key_values = dict(context.empty_past_key_values)
     output_names = [o.name for o in session.get_outputs()]
@@ -180,8 +265,35 @@ def calculate_perplexity_onnxruntime_baseline(
             )
             past_key_values[new_key] = cast("np.ndarray", val)
 
-    return float(np.exp(nll_sum / count))
+    return PerplexityResult.from_mean_nll(nll_sum / count, token_count)
 
+
+def calculate_perplexity_onnxruntime_genai(context: ModelContext, text: str) -> float:
+    """Calculate perplexity sequentially using the ONNX Runtime GenAI API."""
+    return score_onnxruntime_genai(context, text).perplexity
+
+
+def calculate_perplexity_onnxruntime_optimized(
+    context: ModelContext,
+    text: str,
+) -> float:
+    """Calculate perplexity using single-pass ONNX Runtime inference."""
+    return score_onnxruntime_optimized(context, text).perplexity
+
+
+def calculate_perplexity_onnxruntime_baseline(
+    context: ModelContext,
+    text: str,
+) -> float:
+    """Calculate perplexity using sequential execution with manual KV caching."""
+    return score_onnxruntime_baseline(context, text).perplexity
+
+
+SCORERS: dict[str, Scorer] = {
+    "onnxruntime_optimized": score_onnxruntime_optimized,
+    "onnxruntime_genai": score_onnxruntime_genai,
+    "onnxruntime_baseline": score_onnxruntime_baseline,
+}
 
 METHODS: dict[str, Callable[[ModelContext, str], float]] = {
     "onnxruntime_optimized": calculate_perplexity_onnxruntime_optimized,

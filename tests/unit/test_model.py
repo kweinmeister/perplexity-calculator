@@ -187,12 +187,190 @@ class TestModelContext:
     def test_tokenizer_adapter_returns_int32_ndarray(self) -> None:
         raw = Mock()
         raw.encode.return_value = Mock(ids=[4, 5, 6])
-        adapter = model.TokenizerAdapter(raw)
+        adapter = model.TokenizerAdapter(raw, bos_token_id=1)
 
         result = adapter.encode("hello")
 
+        assert adapter.bos_token_id == 1
         assert result.dtype == np.int32
         np.testing.assert_array_equal(result, np.array([4, 5, 6], dtype=np.int32))
+
+
+class TestBosTokenResolution:
+    @staticmethod
+    def _load_fallback(
+        tmp_path: Path,
+        *,
+        token_to_id: Any = None,
+    ) -> tuple[model.ModelContext, Mock]:
+        fake_raw = Mock()
+        fake_raw.compile.return_value = fake_raw
+        fake_raw.token_to_id.return_value = token_to_id
+        with (
+            patch("model.snapshot_download", return_value=str(tmp_path)),
+            patch("tokenizers.Tokenizer.from_file", return_value=fake_raw),
+        ):
+            return (
+                model.load_model("fake/model", backend="onnxruntime_optimized"),
+                fake_raw,
+            )
+
+    def test_fallback_tokenizer_resolves_bos_from_config_json(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        _write_minimal_hf_repo(
+            tmp_path,
+            config={**_MINIMAL_HF_CONFIG, "bos_token_id": 0},
+        )
+        ctx, _raw = self._load_fallback(tmp_path)
+
+        assert ctx.bos_token_id == 0
+        assert isinstance(ctx.tokenizer, model.TokenizerAdapter)
+        assert ctx.tokenizer.bos_token_id == 0
+
+    def test_fallback_tokenizer_resolves_bos_from_tokenizer_config_string(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        _write_minimal_hf_repo(tmp_path, config=_MINIMAL_HF_CONFIG)
+        (tmp_path / "tokenizer_config.json").write_text(
+            json.dumps({"bos_token": "<|bos|>"}),
+        )
+        ctx, fake_raw = self._load_fallback(tmp_path, token_to_id=42)
+
+        assert ctx.bos_token_id == 42
+        fake_raw.token_to_id.assert_called_once_with("<|bos|>")
+
+    def test_fallback_tokenizer_resolves_bos_from_tokenizer_config_dict(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        _write_minimal_hf_repo(tmp_path, config=_MINIMAL_HF_CONFIG)
+        (tmp_path / "tokenizer_config.json").write_text(
+            json.dumps({"bos_token": {"content": "<s>", "special": True}}),
+        )
+        ctx, fake_raw = self._load_fallback(tmp_path, token_to_id=1)
+
+        assert ctx.bos_token_id == 1
+        fake_raw.token_to_id.assert_called_once_with("<s>")
+
+    def test_fallback_tokenizer_respects_explicit_null_bos_in_tokenizer_config(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        _write_minimal_hf_repo(
+            tmp_path,
+            config={**_MINIMAL_HF_CONFIG, "bos_token_id": 151643},
+        )
+        (tmp_path / "tokenizer_config.json").write_text(
+            json.dumps({"bos_token": None}),
+        )
+        ctx, _raw = self._load_fallback(tmp_path)
+
+        assert ctx.bos_token_id is None
+
+    def test_fallback_tokenizer_returns_none_when_no_bos_configured(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        _write_minimal_hf_repo(
+            tmp_path,
+            config={**_MINIMAL_HF_CONFIG, "bos_token_id": None},
+        )
+        (tmp_path / "tokenizer_config.json").write_text(
+            json.dumps({"bos_token": None}),
+        )
+        ctx, _raw = self._load_fallback(tmp_path)
+
+        assert ctx.bos_token_id is None
+
+    def test_fallback_tokenizer_handles_token_to_id_error_gracefully(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        _write_minimal_hf_repo(tmp_path, config=_MINIMAL_HF_CONFIG)
+        (tmp_path / "tokenizer_config.json").write_text(
+            json.dumps({"bos_token": "<|missing|>"}),
+        )
+        fake_raw = Mock()
+        fake_raw.compile.return_value = fake_raw
+        fake_raw.token_to_id.side_effect = RuntimeError("unknown token")
+        with (
+            patch("model.snapshot_download", return_value=str(tmp_path)),
+            patch("tokenizers.Tokenizer.from_file", return_value=fake_raw),
+        ):
+            ctx = model.load_model("fake/err", backend="onnxruntime_optimized")
+
+        assert ctx.bos_token_id is None
+
+    def test_fallback_tokenizer_reads_genai_config_when_hf_missing_bos(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        onnx_dir = _write_minimal_hf_repo(tmp_path, config=_MINIMAL_HF_CONFIG)
+        (onnx_dir / "genai_config.json").write_text(
+            json.dumps({"model": {"bos_token_id": 7}}),
+        )
+        ctx, _raw = self._load_fallback(tmp_path)
+
+        assert ctx.bos_token_id == 7
+
+    def test_genai_backend_ignores_synthesized_zero_bos_when_hf_has_none(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        _write_minimal_hf_repo(
+            tmp_path,
+            config={**_MINIMAL_HF_CONFIG, "bos_token_id": None},
+        )
+        fake_og_tok = Mock()
+        fake_og_tok.bos_token_id = 0
+        fake_og_tok.to_token_id.return_value = -1
+
+        with (
+            patch("model.snapshot_download", return_value=str(tmp_path)),
+            patch("onnxruntime_genai.Model", return_value=Mock()),
+            patch("onnxruntime_genai.Tokenizer", return_value=fake_og_tok),
+            model.load_model("fake/synth-no-bos", backend="onnxruntime_genai") as ctx,
+        ):
+            assert ctx.bos_token_id is None
+
+    def test_genai_backend_uses_repo_genai_config_bos_token_id(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        onnx_dir = _write_minimal_hf_repo(tmp_path, config=_MINIMAL_HF_CONFIG)
+        (onnx_dir / "genai_config.json").write_text(
+            json.dumps({"model": {"bos_token_id": 128000}}),
+        )
+        fake_og_tok = Mock()
+        fake_og_tok.bos_token_id = 128000
+
+        with (
+            patch("model.snapshot_download", return_value=str(tmp_path)),
+            patch("onnxruntime_genai.Model", return_value=Mock()),
+            patch("onnxruntime_genai.Tokenizer", return_value=fake_og_tok),
+            model.load_model("fake/repo-genai", backend="onnxruntime_genai") as ctx,
+        ):
+            assert ctx.bos_token_id == 128000
+
+    def test_genai_backend_falls_back_to_og_tokenizer_bos_when_repo_config_exists(
+        self,
+        tmp_path: Path,
+    ) -> None:
+        onnx_dir = _write_minimal_hf_repo(tmp_path, config=_MINIMAL_HF_CONFIG)
+        (onnx_dir / "genai_config.json").write_text("{}")
+        fake_og_tok = Mock()
+        fake_og_tok.bos_token_id = 5
+
+        with (
+            patch("model.snapshot_download", return_value=str(tmp_path)),
+            patch("onnxruntime_genai.Model", return_value=Mock()),
+            patch("onnxruntime_genai.Tokenizer", return_value=fake_og_tok),
+            model.load_model("fake/og-bos", backend="onnxruntime_genai") as ctx,
+        ):
+            assert ctx.bos_token_id == 5
 
 
 class TestLoadModelFallbackTokenizer:

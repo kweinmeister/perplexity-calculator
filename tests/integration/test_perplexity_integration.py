@@ -104,3 +104,32 @@ def test_backends_agree(
     if context.og_model is not None:
         genai = perplexity.calculate_perplexity_onnxruntime_genai(context, text)
         assert genai == pytest.approx(optimized, rel=1e-3)
+
+
+def test_structured_scoring_and_bos_control(
+    loaded_model: tuple[model.ModelContext, str],
+) -> None:
+    """Verify structured results match METHODS and --bos affects 1-token scoring."""
+    context, model_id = loaded_model
+    sample = "Hello world! This is a short sentence."
+    result = perplexity.score_onnxruntime_optimized(context, sample)
+    ppl = perplexity.calculate_perplexity_onnxruntime_optimized(context, sample)
+    assert result.perplexity == pytest.approx(ppl, rel=1e-6)
+    assert result.token_count >= 2
+    assert result.mean_nll > 0.0
+
+    if model_id == model.DEFAULT_MODEL_ID:
+        assert context.bos_token_id == 0
+        without_bos = perplexity.score_onnxruntime_optimized(
+            context,
+            "Hello",
+            bos=False,
+        )
+        with_bos = perplexity.score_onnxruntime_optimized(context, "Hello", bos=True)
+        assert without_bos.token_count == 1
+        assert without_bos.perplexity == float("inf")
+        assert with_bos.token_count == 2
+        assert with_bos.perplexity < float("inf")
+        if context.og_model is not None:
+            genai_bos = perplexity.score_onnxruntime_genai(context, "Hello", bos=True)
+            assert genai_bos.perplexity == pytest.approx(with_bos.perplexity, rel=1e-3)

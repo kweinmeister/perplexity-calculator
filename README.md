@@ -5,8 +5,8 @@ A Python tool to calculate the perplexity of text using ONNX-based Language Mode
 ## Project Structure
 
 - `main.py`: Entry point for the CLI.
-- `perplexity.py`: Core logic for perplexity calculation methods and backend registry.
-- `model.py`: Model loading, staging, tokenizer adaptation, and context management.
+- `perplexity.py`: Core logic for perplexity calculation methods and backend registries.
+- `model.py`: Model loading, staging, tokenizer adaptation, BOS resolution, and context management.
 - `data_utils.py`: Test/benchmark YAML loading and batch execution helpers.
 - `benchmark_*.py`: Scripts for performance profiling.
 
@@ -62,14 +62,51 @@ echo "Hello world" | uv run main.py --method onnxruntime_optimized
 ### Advanced Options
 
 ```bash
-usage: main.py [-h] [--model MODEL] [--method METHOD] [text]
+usage: main.py [-h] [--file PATH] [--batch PATH] [--model MODEL]
+               [--method METHOD] [--format {text,json}] [--bos | --no-bos]
+               [text]
 
 options:
-  -h, --help       show this help message and exit
-  --model MODEL    Hugging Face model ID (default: onnx-community/SmolLM2-135M-ONNX)
-  --method METHOD  Calculation method: 'onnxruntime_optimized', 'onnxruntime_genai',
-                   or 'onnxruntime_baseline' (default: onnxruntime_optimized)
+  -h, --help            show this help message and exit
+  --file PATH           Read input text from PATH (repeatable for batch scoring)
+  --batch PATH          Read multiple inputs from PATH, one text per non-empty line
+  --model MODEL         Hugging Face model ID (default: onnx-community/SmolLM2-135M-ONNX)
+  --method METHOD       Calculation method: 'onnxruntime_optimized', 'onnxruntime_genai',
+                        or 'onnxruntime_baseline' (default: onnxruntime_optimized)
+  --format {text,json}  Output format (default: text)
+  --bos, --no-bos       Force prepending (--bos) or stripping (--no-bos) a leading BOS
+                        token. Default uses tokenizer output as-is.
 ```
+
+#### File, Batch, JSON, and BOS Examples
+
+Score one or more files while loading the model once:
+
+```bash
+uv run main.py --file doc1.txt --file doc2.txt
+```
+
+Score a batch file (one input per non-empty line):
+
+```bash
+uv run main.py --batch inputs.txt
+```
+
+Emit structured JSON (`perplexity`, `token_count`, and `mean_nll`; non-finite values serialize as `null`, and `token_count` counts all input tokens including any leading BOS token while `mean_nll` averages over the `token_count - 1` scored tokens):
+
+```bash
+uv run main.py --format json "The quick brown fox jumps over the lazy dog"
+uv run main.py --batch inputs.txt --format json
+```
+
+Explicitly prepend or strip the leading BOS token:
+
+```bash
+uv run main.py --bos "Hello"
+uv run main.py --no-bos "Hello world"
+```
+
+Single inputs (positional text or stdin) emit a bare float (`f"{ppl:.4f}"`) in `text` mode and a JSON object in `json` mode. Flagged file inputs (`--file` and `--batch`) always emit `<source>\t<ppl>` per line in `text` mode and a JSON array with a `source` field (`<path>` or `<path>:<line>`) in `json` mode.
 
 ## Testing
 
