@@ -79,7 +79,7 @@ def load_model(
     else:
         # Fallback to 'tokenizers' library
         try:
-            from tokenizers import Tokenizer
+            from tokenizers import CompiledTokenizer, Tokenizer
 
             tokenizer_candidates = [os.path.join(model_path, "tokenizer.json")]
             if repo_root != model_path:
@@ -93,11 +93,11 @@ def load_model(
                     "Falling back to 'tokenizers' library using %s",
                     tokenizer_json,
                 )
-                raw_tokenizer = Tokenizer.from_file(tokenizer_json)
+                raw_tokenizer = Tokenizer.from_file(tokenizer_json).compile()
 
                 # Create adapter to match OG interface
                 class TokenizerAdapter:
-                    def __init__(self, raw: "Tokenizer") -> None:
+                    def __init__(self, raw: "CompiledTokenizer") -> None:
                         self.raw = raw
 
                     def encode(self, text: str) -> np.ndarray:

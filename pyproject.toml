@@ -8,7 +8,7 @@ dependencies = [
     "huggingface-hub>=1.27.0",
     "numpy>=2.5.2",
     "onnxruntime-genai>=0.15.2",
-    "tokenizers>=0.23.1",
+    "tokenizers>=1.0.0",
     "pyyaml>=6.0.3",
 ]
 
