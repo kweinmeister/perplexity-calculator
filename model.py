@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import tempfile
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -16,6 +17,10 @@ class ModelContext:
     model_path: str
     tokenizer: Any  # Should comply with encode(str) -> np.ndarray
     og_model: og.Model | None = None
+    _temp_dir: tempfile.TemporaryDirectory[str] | None = field(
+        default=None,
+        repr=False,
+    )
     _ort_session: ort.InferenceSession | None = field(default=None, init=False)
     _empty_past_key_values: dict[str, np.ndarray] | None = field(
         default=None,

@@ -1,7 +1,10 @@
 import argparse
+import json
 import logging
 import os
+import shutil
 import sys
+import tempfile
 from collections.abc import Callable
 from typing import cast
 
@@ -20,6 +23,156 @@ logging.basicConfig(
     stream=sys.stderr,
 )
 logger = logging.getLogger(__name__)
+
+
+def _build_genai_config(
+    config: dict,
+    onnx_filename: str = "model.onnx",
+) -> dict | None:
+    """Build a minimal genai_config.json dict from a Hugging Face config.json."""
+    required = (
+        "hidden_size",
+        "num_attention_heads",
+        "num_hidden_layers",
+        "vocab_size",
+        "model_type",
+    )
+    if any(config.get(key) is None for key in required):
+        return None
+
+    hidden_size = int(config["hidden_size"])
+    num_attention_heads = int(config["num_attention_heads"])
+    if num_attention_heads <= 0:
+        return None
+
+    num_hidden_layers = int(config["num_hidden_layers"])
+    num_key_value_heads = int(config.get("num_key_value_heads", num_attention_heads))
+    head_size = int(config.get("head_dim") or (hidden_size // num_attention_heads))
+    context_length = int(config.get("max_position_embeddings", 2048))
+
+    bos_token_id = config.get("bos_token_id", 0)
+    eos_token_id = config.get("eos_token_id", 0)
+    pad_token_id = config.get("pad_token_id")
+    if pad_token_id is None:
+        pad_token_id = (
+            eos_token_id[0]
+            if isinstance(eos_token_id, list) and eos_token_id
+            else eos_token_id
+        )
+
+    return {
+        "model": {
+            "bos_token_id": bos_token_id,
+            "context_length": context_length,
+            "decoder": {
+                "session_options": {
+                    "log_id": "onnxruntime-genai",
+                    "provider_options": [],
+                },
+                "filename": onnx_filename,
+                "head_size": head_size,
+                "hidden_size": hidden_size,
+                "inputs": {
+                    "input_ids": "input_ids",
+                    "attention_mask": "attention_mask",
+                    "past_key_names": "past_key_values.%d.key",
+                    "past_value_names": "past_key_values.%d.value",
+                },
+                "outputs": {
+                    "logits": "logits",
+                    "present_key_names": "present.%d.key",
+                    "present_value_names": "present.%d.value",
+                },
+                "num_attention_heads": num_attention_heads,
+                "num_hidden_layers": num_hidden_layers,
+                "num_key_value_heads": num_key_value_heads,
+            },
+            "eos_token_id": eos_token_id,
+            "pad_token_id": pad_token_id,
+            "type": config["model_type"],
+            "vocab_size": int(config["vocab_size"]),
+        },
+        "search": {
+            "diversity_penalty": 0.0,
+            "do_sample": False,
+            "early_stopping": True,
+            "length_penalty": 1.0,
+            "max_length": context_length,
+            "min_length": 0,
+            "no_repeat_ngram_size": 0,
+            "num_beams": 1,
+            "num_return_sequences": 1,
+            "past_present_share_buffer": False,
+            "repetition_penalty": 1.0,
+            "temperature": 1.0,
+            "top_k": 1,
+            "top_p": 1.0,
+        },
+    }
+
+
+def _link_or_copy(src: str, dst: str) -> None:
+    """Hardlink a resolved file path into dst (copying across filesystems).
+
+    Resolving symlinks keeps model.onnx and external data files inside the
+    same directory so onnxruntime-genai's external-data validation succeeds
+    with Hugging Face's content-addressed blob cache.
+    """
+    real_src = os.path.realpath(src)
+    try:
+        os.link(real_src, dst)
+    except OSError:
+        shutil.copy2(real_src, dst)
+
+
+def _prepare_genai_model_dir(
+    repo_root: str,
+    model_dir: str,
+    onnx_filename: str = "model.onnx",
+) -> tuple[str, tempfile.TemporaryDirectory[str]] | None:
+    """Stage model files with a synthesized genai_config.json when absent."""
+    if os.path.exists(os.path.join(model_dir, "genai_config.json")):
+        return None
+
+    config_path = os.path.join(repo_root, "config.json")
+    onnx_path = os.path.join(model_dir, onnx_filename)
+    if not (os.path.exists(config_path) and os.path.exists(onnx_path)):
+        return None
+
+    try:
+        with open(config_path) as f:
+            hf_config = json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        logger.warning(
+            "Failed to read %s for genai_config synthesis: %s", config_path, e
+        )
+        return None
+
+    genai_config = _build_genai_config(hf_config, onnx_filename)
+    if genai_config is None:
+        return None
+
+    temp_dir = tempfile.TemporaryDirectory(prefix="ppl-genai-")
+    try:
+        for entry in os.listdir(repo_root):
+            src = os.path.join(repo_root, entry)
+            if os.path.isfile(src):
+                _link_or_copy(src, os.path.join(temp_dir.name, entry))
+
+        for entry in os.listdir(model_dir):
+            if entry == onnx_filename or entry.startswith(f"{onnx_filename}_"):
+                src = os.path.join(model_dir, entry)
+                dst = os.path.join(temp_dir.name, entry)
+                if os.path.isfile(src) and not os.path.exists(dst):
+                    _link_or_copy(src, dst)
+
+        with open(os.path.join(temp_dir.name, "genai_config.json"), "w") as f:
+            json.dump(genai_config, f, indent=2)
+    except OSError:
+        temp_dir.cleanup()
+        raise
+
+    return temp_dir.name, temp_dir
 
 
 def load_model(
@@ -65,12 +218,28 @@ def load_model(
     logger.info("Initializing ONNX GenAI Model...")
     genai_model = None
     tokenizer = None
+    temp_dir: tempfile.TemporaryDirectory[str] | None = None
+    genai_load_path = model_path
+
+    if not os.path.exists(os.path.join(model_path, "genai_config.json")):
+        staged = _prepare_genai_model_dir(repo_root, model_path)
+        if staged is not None:
+            genai_load_path, temp_dir = staged
+            logger.info(
+                "Synthesized 'genai_config.json' in staged directory: %s",
+                genai_load_path,
+            )
 
     try:
-        genai_model = og.Model(model_path)
+        genai_model = og.Model(genai_load_path)
     except (RuntimeError, OSError, ValueError) as e:
         logger.warning("Failed to load ONNX GenAI Model: %s", e)
+        if temp_dir is not None:
+            temp_dir.cleanup()
+            temp_dir = None
         # Identify if we can proceed without og.Model (e.g. using tokenizers + raw ORT)
+    else:
+        model_path = genai_load_path
 
     # Initialize tokenizer
     logger.info("Initializing Tokenizer...")
@@ -117,7 +286,7 @@ def load_model(
         sys.exit(1)
 
     logger.info("Model and Tokenizer loaded successfully.")
-    return model.ModelContext(model_path, tokenizer, genai_model)
+    return model.ModelContext(model_path, tokenizer, genai_model, _temp_dir=temp_dir)
 
 
 def load_test_data(filepath: str = "test_data.yaml") -> list[dict]:
